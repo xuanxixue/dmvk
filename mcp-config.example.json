@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "dmvk": {
+      "type": "stdio",
+      "command": "<dmvk 可执行文件绝对路径，例如 /path/to/target/release/dmvk 或 dmvk.exe>",
+      "args": ["mcp"],
+      "env": {
+        "DMVK_LEAN": "<可选：Lean 4 的 lean 可执行文件路径；未安装可留空，仅使用内置内核>",
+        "DMVK_LEDGER": "<可选：本地审计账本路径，默认 dmvk-ledger.jsonl>"
+      }
+    }
+  }
+}

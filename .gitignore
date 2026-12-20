@@ -1,0 +1,22 @@
+# 编译产物
+/target/
+*.rlib
+*.rmeta
+*.exe
+*.dll
+*.so
+*.dylib
+
+# 本地审计账本（含本地判定记录，不随仓库分发）
+dmvk-ledger.jsonl
+*.corrupt.bak
+
+# Lean 工具链本地副本
+/lean/
+
+# 编辑器 / 系统
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/

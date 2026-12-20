@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DMVK · 确定性数学验证内核</title>
+<style>
+:root {
+  --bg: #f6f7f9;
+  --panel: #ffffff;
+  --ink: #1a1d23;
+  --ink-2: #555d6b;
+  --ink-3: #8a93a3;
+  --line: #dfe3ea;
+  --accent: #2f6df6;
+  --proved: #6b3fd4;
+  --exact: #17864a;
+  --certified: #0d7f96;
+  --refuted: #c42b35;
+  --conditional: #b4670b;
+  --unknown: #6b7280;
+  --invalid: #8f1d2c;
+  --mono: ui-monospace, "SF Mono", "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace;
+  --sans: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #14171c;
+    --panel: #1c2028;
+    --ink: #e7eaf0;
+    --ink-2: #a7b0c0;
+    --ink-3: #737d8f;
+    --line: #2c323d;
+    --accent: #5c8dff;
+    --proved: #a078f0;
+    --exact: #3fc47c;
+    --certified: #35b3cc;
+    --refuted: #f0626d;
+    --conditional: #e09a3a;
+    --unknown: #8b93a4;
+    --invalid: #e05566;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body {
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--sans);
+  font-size: 15px;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+}
+.wrap { max-width: 1080px; margin: 0 auto; padding: 28px 20px 64px; }
+
+header { margin-bottom: 22px; }
+h1 {
+  font-size: 22px; font-weight: 650; margin: 0 0 6px;
+  letter-spacing: .2px;
+}
+h1 .tag {
+  font-family: var(--mono); font-size: 12px; font-weight: 500;
+  color: var(--ink-3); margin-left: 8px;
+}
+.sub { color: var(--ink-2); font-size: 13.5px; margin: 0; }
+
+.panel {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 18px;
+  margin-bottom: 16px;
+}
+.panel h2 {
+  font-size: 13px; font-weight: 600; text-transform: uppercase;
+  letter-spacing: .8px; color: var(--ink-3);
+  margin: 0 0 12px;
+}
+
+textarea {
+  width: 100%;
+  min-height: 62px;
+  font-family: var(--mono);
+  font-size: 15px;
+  padding: 11px 13px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--bg);
+  color: var(--ink);
+  resize: vertical;
+}
+textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; border-color: transparent; }
+
+.row { display: flex; gap: 10px; align-items: center; margin-top: 11px; flex-wrap: wrap; }
+button {
+  font-family: var(--sans);
+  font-size: 14px;
+  font-weight: 550;
+  padding: 8px 18px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: var(--accent);
+  color: #fff;
+  cursor: pointer;
+}
+button:hover { filter: brightness(1.07); }
+button:disabled { opacity: .5; cursor: not-allowed; }
+button.ghost {
+  background: transparent;
+  color: var(--ink-2);
+  border-color: var(--line);
+  font-weight: 500;
+  padding: 5px 11px;
+  font-size: 12.5px;
+}
+button.ghost:hover { color: var(--ink); border-color: var(--ink-3); }
+
+.examples { margin-top: 12px; display: flex; flex-wrap: wrap; gap: 6px; }
+
+.verdict {
+  display: inline-flex; align-items: center; gap: 8px;
+  font-family: var(--mono);
+  font-size: 15px; font-weight: 650;
+  padding: 6px 14px;
+  border-radius: 6px;
+  letter-spacing: .6px;
+}
+.verdict::before {
+  content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor;
+}
+.v-PROVEN { color: var(--proved); background: color-mix(in srgb, var(--proved) 12%, transparent); }
+.v-EXACT { color: var(--exact); background: color-mix(in srgb, var(--exact) 12%, transparent); }
+.v-CERTIFIED { color: var(--certified); background: color-mix(in srgb, var(--certified) 12%, transparent); }
+.v-REFUTED { color: var(--refuted); background: color-mix(in srgb, var(--refuted) 12%, transparent); }
+.v-CONDITIONAL { color: var(--conditional); background: color-mix(in srgb, var(--conditional) 12%, transparent); }
+.v-UNKNOWN { color: var(--unknown); background: color-mix(in srgb, var(--unknown) 12%, transparent); }
+.v-INVALID { color: var(--invalid); background: color-mix(in srgb, var(--invalid) 12%, transparent); }
+
+.headline { margin: 12px 0 0; font-size: 14.5px; color: var(--ink); }
+
+dl { margin: 14px 0 0; display: grid; grid-template-columns: 92px 1fr; gap: 7px 14px; font-size: 13.5px; }
+dt { color: var(--ink-3); font-size: 12.5px; padding-top: 1px; }
+dd { margin: 0; font-family: var(--mono); font-size: 13px; word-break: break-all; }
+
+.steps { margin: 10px 0 0; padding-left: 18px; font-size: 13px; color: var(--ink-2); }
+.steps li { margin: 3px 0; font-family: var(--mono); font-size: 12.5px; }
+
+pre {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 10px 12px;
+  overflow-x: auto;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  margin: 8px 0 0;
+  color: var(--ink-2);
+}
+
+.legend { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 8px 18px; font-size: 13px; }
+.legend div { display: flex; gap: 9px; align-items: baseline; }
+.legend b { font-family: var(--mono); font-size: 12px; min-width: 96px; }
+.legend span { color: var(--ink-2); font-size: 12.5px; }
+
+table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+th { color: var(--ink-3); font-weight: 550; font-size: 11.5px; text-transform: uppercase; letter-spacing: .5px; }
+td.mono { font-family: var(--mono); }
+td.v { font-family: var(--mono); font-weight: 600; font-size: 12px; }
+
+.chain-ok { color: var(--exact); font-weight: 600; }
+.chain-bad { color: var(--refuted); font-weight: 600; }
+.muted { color: var(--ink-3); font-size: 12.5px; }
+.hidden { display: none; }
+.err { color: var(--refuted); font-size: 13px; margin-top: 10px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <h1>DMVK<span class="tag">Deterministic Mathematical Verification Kernel</span></h1>
+  <p class="sub">
+    AI 只能提交输入；结论只能由内核产出。找不到反例不等于证明成立——代数相等但定义域不同一律降级为 CONDITIONAL。
+  </p>
+</header>
+
+<div class="panel">
+  <h2>提交命题</h2>
+  <textarea id="input" spellcheck="false"
+    placeholder="sin(x)^2 + cos(x)^2 = 1"></textarea>
+  <div class="row">
+    <button id="go">验证</button>
+    <button class="ghost" id="clear">清空</button>
+    <span class="muted">Ctrl / Cmd + Enter 提交</span>
+  </div>
+  <div class="examples" id="examples"></div>
+  <div class="err hidden" id="err"></div>
+</div>
+
+<div class="panel hidden" id="resultPanel">
+  <h2>判定结果</h2>
+  <span class="verdict" id="verdict">—</span>
+  <p class="headline" id="headline"></p>
+  <dl id="details"></dl>
+  <div id="stepsWrap" class="hidden">
+    <p class="muted" style="margin:14px 0 0">判定步骤链</p>
+    <ol class="steps" id="steps"></ol>
+  </div>
+  <div id="leanWrap" class="hidden">
+    <p class="muted" style="margin:14px 0 0">Lean 4 独立内核复核</p>
+    <pre id="leanSrc"></pre>
+  </div>
+</div>
+
+<div class="panel">
+  <h2>结论语义</h2>
+  <div class="legend">
+    <div><b class="v-PROVEN" style="background:none">PROVEN</b><span>Lean 4 内核已独立检查通过</span></div>
+    <div><b class="v-EXACT" style="background:none">EXACT</b><span>精确运算证明成立，定义域一致</span></div>
+    <div><b class="v-CERTIFIED" style="background:none">CERTIFIED</b><span>已获得严格误差界 / 数值证书</span></div>
+    <div><b class="v-REFUTED" style="background:none">REFUTED</b><span>已获得定义域内的严格反例</span></div>
+    <div><b class="v-CONDITIONAL" style="background:none">CONDITIONAL</b><span>仅在补充条件下成立</span></div>
+    <div><b class="v-UNKNOWN" style="background:none">UNKNOWN</b><span>当前方法无法判断（不是证明）</span></div>
+    <div><b class="v-INVALID" style="background:none">INVALID</b><span>表达式或类型不合法</span></div>
+  </div>
+</div>
+
+<div class="panel">
+  <h2>只追加审计链</h2>
+  <p class="muted" id="chainStatus">加载中…</p>
+  <table id="ledgerTable" class="hidden">
+    <thead><tr><th>#</th><th>时间</th><th>结论</th><th>命题</th><th>证书指纹</th></tr></thead>
+    <tbody id="ledgerBody"></tbody>
+  </table>
+</div>
+
+</div>
+
+<script>
+const EXAMPLES = [
+  ["sin(x)^2 + cos(x)^2 = 1", "恒等式"],
+  ["(x^2-1)/(x-1) = x+1", "定义域陷阱"],
+  ["(x^2-1)/(x-1) = x+1 where x != 1", "补上约束"],
+  ["sin(x)^2 + cos(x)^2 = 2", "假恒等式"],
+  ["x^2 = x", "假命题"],
+  ["sin(2*x) = 2*sin(x)*cos(x)", "倍角"],
+  ["exp(x)*exp(-x) = 1", "指数合并"],
+  ["sqrt(x)^2 = x", "根式定义域"],
+  ["tan(x)*cos(x) = sin(x)", "tan 不可约去"],
+  ["abs(x) = x", "区间反例"],
+  ["asin(x)+acos(x) = pi/2", "不可判定"],
+  ["1/0 = 1", "除零"],
+  ["var n : Int  2*n + 3 = 3 + 2*n", "整数线性"]
+];
+
+const $ = id => document.getElementById(id);
+
+const exBox = $("examples");
+EXAMPLES.forEach(([expr, label]) => {
+  const b = document.createElement("button");
+  b.className = "ghost";
+  b.textContent = label;
+  b.title = expr;
+  b.onclick = () => { $("input").value = expr; run(); };
+  exBox.appendChild(b);
+});
+
+function esc(s) {
+  return String(s).replace(/[&<>"]/g, c =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+}
+
+async function run() {
+  const input = $("input").value.trim();
+  if (!input) return;
+  $("go").disabled = true;
+  $("err").classList.add("hidden");
+  try {
+    const r = await fetch("/verify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ input })
+    });
+    const j = await r.json();
+    if (j.error) throw new Error(j.error);
+    render(j);
+    loadLedger();
+  } catch (e) {
+    $("err").textContent = "验证失败：" + e.message;
+    $("err").classList.remove("hidden");
+  } finally {
+    $("go").disabled = false;
+  }
+}
+
+function render(j) {
+  const c = j.cert;
+  $("resultPanel").classList.remove("hidden");
+  const v = $("verdict");
+  v.className = "verdict v-" + j.verdict;
+  v.textContent = j.verdict;
+  $("headline").textContent = j.headline;
+
+  let rows = [];
+  if (c.domain && c.domain.length)
+    rows.push(["定义域", esc(c.domain.join(" ; "))]);
+  if (c.counterexample) {
+    const a = Object.entries(c.counterexample.assignment)
+      .map(([k, val]) => k + " = " + val).join(", ");
+    rows.push(["反例赋值", esc(a)]);
+    rows.push(["差区间", "[" + c.counterexample.diff[0] + ", " + c.counterexample.diff[1] + "] 严格不含 0"]);
+  }
+  if (c.vars && c.vars.length)
+    rows.push(["代数变量", esc(c.vars.join(", "))]);
+  if (c.rules && c.rules.length)
+    rows.push(["重写规则", c.rules.map(r =>
+      esc(r.var + "^" + r.power + " → " + r.replacement)).join("<br>")]);
+  rows.push(["证书类型", esc(c.kind)]);
+  if (j.record && j.record.hash)
+    rows.push(["审计记录", "#" + j.record.seq + " · " + esc(j.record.hash.slice(0, 24)) + "…"]);
+
+  $("details").innerHTML = rows.map(([k, val]) =>
+    `<dt>${k}</dt><dd>${val}</dd>`).join("");
+
+  if (c.steps && c.steps.length) {
+    $("stepsWrap").classList.remove("hidden");
+    $("steps").innerHTML = c.steps.map(s => `<li>${esc(s)}</li>`).join("");
+  } else {
+    $("stepsWrap").classList.add("hidden");
+  }
+
+  if (c.lean_source) {
+    $("leanWrap").classList.remove("hidden");
+    const out = (c.lean_output || "").trim();
+    $("leanSrc").textContent = c.lean_source +
+      (out ? "\n-- 内核输出 --\n" + out : "\n-- 内核通过，无诊断输出 --");
+  } else {
+    $("leanWrap").classList.add("hidden");
+  }
+}
+
+async function loadLedger() {
+  try {
+    const r = await fetch("/ledger");
+    const j = await r.json();
+    const st = $("chainStatus");
+    if (j.chain.ok) {
+      st.innerHTML = `<span class="chain-ok">✓ 哈希链完整</span> · 共 ${j.chain.count} 条记录`;
+    } else {
+      st.innerHTML = `<span class="chain-bad">✗ 哈希链校验失败</span> · ${esc(j.chain.error)}`;
+    }
+    const recs = j.records || [];
+    if (!recs.length) {
+      $("ledgerTable").classList.add("hidden");
+      return;
+    }
+    $("ledgerTable").classList.remove("hidden");
+    $("ledgerBody").innerHTML = recs.slice(0, 40).map(r => `
+      <tr>
+        <td class="mono">${r.seq}</td>
+        <td class="mono">${esc(r.timestamp)}</td>
+        <td class="v v-${r.verdict}">${r.verdict}</td>
+        <td class="mono">${esc(r.input)}</td>
+        <td class="mono muted">${esc(r.cert_fingerprint.slice(0, 16))}…</td>
+      </tr>`).join("");
+  } catch (e) {
+    $("chainStatus").textContent = "无法读取审计链：" + e.message;
+  }
+}
+
+$("go").onclick = run;
+$("clear").onclick = () => {
+  $("input").value = "";
+  $("resultPanel").classList.add("hidden");
+  $("input").focus();
+};
+$("input").addEventListener("keydown", e => {
+  if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); run(); }
+});
+
+loadLedger();
+</script>
+</body>
+</html>

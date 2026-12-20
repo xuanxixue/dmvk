@@ -1,0 +1,20 @@
+[package]
+name = "dmvk"
+version = "0.2.0"
+edition = "2021"
+description = "Deterministic Mathematical Verification Kernel"
+rust-version = "1.75"
+
+# DMVK 可信内核：零外部依赖。
+# 所有精确算术、哈希、HTTP 服务均为自研实现，便于逐行审计与可重复构建。
+[dependencies]
+
+[profile.release]
+opt-level = 2
+panic = "unwind"
+overflow-checks = true
+debug-assertions = true
+
+[[bin]]
+name = "dmvk"
+path = "src/main.rs"
