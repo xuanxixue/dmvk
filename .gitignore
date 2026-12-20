@@ -19,4 +19,4 @@ dmvk-ledger.jsonl
 Thumbs.db
 *.swp
 .idea/
-.vscode/
+.vscode/.ms_upload_cache

@@ -22,13 +22,28 @@ pub fn lean_binary() -> Option<String> {
             return Some(p);
         }
     }
-    // 常见安装位置
-    for cand in [
-        "D:/dmvktools/lean4/lean-4.37.1-windows/bin/lean.exe",
-        "D:/dmvktools/lean4/bin/lean.exe",
-    ] {
+    // 常见安装位置（跨平台探测；不存在的路径一律跳过）
+    let mut candidates: Vec<String> = vec![
+        "/usr/local/bin/lean".to_string(),
+        "/usr/bin/lean".to_string(),
+    ];
+    // elan 默认安装目录（~/.elan/bin）
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        for bin in [".elan/bin/lean", ".elan/bin/lean.exe"] {
+            candidates.push(format!("{}/{}", home, bin));
+        }
+    }
+    for cand in &candidates {
         if std::path::Path::new(cand).exists() {
-            return Some(cand.to_string());
+            return Some(cand.clone());
+        }
+    }
+    // PATH 上查找 lean / lean.exe
+    for cmd in ["lean", "lean.exe"] {
+        if let Ok(out) = Command::new(cmd).arg("--version").output() {
+            if out.status.success() {
+                return Some(cmd.to_string());
+            }
         }
     }
     None
