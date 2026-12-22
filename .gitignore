@@ -9,6 +9,7 @@
 
 # 本地审计账本（含本地判定记录，不随仓库分发）
 dmvk-ledger.jsonl
+dmvk-ledger.jsonl.lock
 *.corrupt.bak
 
 # Lean 工具链本地副本
@@ -20,3 +21,4 @@ Thumbs.db
 *.swp
 .idea/
 .vscode/.ms_upload_cache
+.ms_upload_cache
