@@ -716,6 +716,320 @@ pub fn search_violation(
     }
 }
 
+/// 自适应反例搜索 —— 区间分支定界（Branch & Bound）。
+///
+/// 与 `search_counterexample`（固定网格）不同，本函数用严格区间算术计算
+/// `f = lhs - rhs` 在子区间上的界，并**根据区间符号做出决策**：
+///   - 区间严格不含 0 且符号与命题冲突 → 立即在该区间内取一点作为反例；
+///   - 区间跨零 → 优先细分（对半），收敛到某个确定符号的子区间后停止；
+///   - 用"区间宽度 × |f|上界"优先级队列，优先探索最有希望找到反例的区域。
+///
+/// 这仍是**可靠性优先**：只报告"严格可证"的反例，找不到绝不等于成立。
+pub fn search_counterexample_adaptive(
+    claim: &Claim,
+    ctx: &Ctx,
+    max_iters: usize,
+) -> Result<Option<Found>, String> {
+    let mut syms = BTreeMap::new();
+    claim.lhs.free_symbols(&mut syms);
+    claim.rhs.free_symbols(&mut syms);
+    for c in &claim.constraints {
+        c.lhs.free_symbols(&mut syms);
+        c.rhs.free_symbols(&mut syms);
+    }
+    let names: Vec<String> = syms
+        .keys()
+        .filter(|s| !matches!(s.as_str(), "pi" | "PI" | "Pi" | "e" | "E"))
+        .cloned()
+        .collect();
+    if names.is_empty() {
+        return Ok(None); // 无量，直接交给常量判定
+    }
+    if names.len() > 4 {
+        return Err("变量数超过 4，反例搜索空间过大".into());
+    }
+    let diff = Expr::sub(claim.lhs.clone(), claim.rhs.clone());
+
+    // 搜索只覆盖有限的初始盒；找不到反例仍然不能推出命题成立。
+    // Nat 变量从 0 开始，避免把负数区域浪费在不可能的赋值上。
+    let seed: Vec<Iv> = names
+        .iter()
+        .map(|n| {
+            let so = ctx.sort_or_real(n);
+            let (l, h) = match so {
+                crate::ast::Sort::Nat => (0.0, 16.0),
+                crate::ast::Sort::Int | crate::ast::Sort::Real => (-16.0, 16.0),
+            };
+            Iv::new(l, h)
+        })
+        .collect();
+
+    // 简单优先队列：用 Vec 每次取最大"得分"的盒子
+    let mut queue: Vec<(f64, usize, Vec<Iv>)> = Vec::new();
+    let score = box_score(&diff, &names, &seed);
+    queue.push((score, 0usize, seed));
+
+    let mut iteration = 0usize;
+    while let Some((_, depth, bx)) = pop_max(&mut queue) {
+        if iteration >= max_iters || depth > 60 {
+            return Ok(None);
+        }
+        iteration += 1;
+
+        // 若整数/自然数变量所在盒子没有任何可取整数点，则可安全剪枝。
+        if !box_has_sort_point(ctx, &names, &bx) {
+            continue;
+        }
+
+        // 仅当区间证明约束在整个盒子上都不成立时剪枝。定义域边界
+        // （例如 1/x 在跨过 0 的盒子上）不能被当作整个盒子不可行。
+        let env: BTreeMap<String, Iv> = names
+            .iter()
+            .cloned()
+            .zip(bx.iter().copied())
+            .collect();
+        if !constraints_possible(claim, &env)? {
+            continue;
+        }
+
+        // 尝试在盒内构造一个精确赋值。整数变量只会取整数，且约束、
+        // 定义域和原命题都会在该赋值上再次检查。
+        if let Some(found) = sample_midpoint(claim, ctx, &names, &bx) {
+            return Ok(Some(found));
+        }
+
+        // 盒子整体满足命题时无需继续细分；其余情况要继续缩小，不能
+        // 因为区间跨越定义域边界就直接丢弃整个盒子。
+        match eval_iv(&diff, &env) {
+            Ok(fiv) if relation_all_holds(claim.rel, &fiv) => continue,
+            Ok(_) => {}
+            Err(EvalErr::DomainViolation(_)) => {}
+            Err(EvalErr::Unsupported(msg)) => {
+                return Err(format!("自适应反例搜索不支持该表达式：{}", msg));
+            }
+            Err(EvalErr::Unbound(name)) => {
+                return Err(format!("自适应反例搜索变量未绑定：{}", name));
+            }
+        }
+
+        if iteration >= max_iters {
+            return Ok(None);
+        }
+
+        // 跨零、定义域不确定或无法在当前样本证实的盒子都细分。
+        if let Some(widest) = widest_splittable_dim(&bx, ctx, &names) {
+            let (left, right) = split_box(&bx, widest);
+            let s_l = box_score(&diff, &names, &left);
+            let s_r = box_score(&diff, &names, &right);
+            queue.push((s_l, depth + 1, left));
+            queue.push((s_r, depth + 1, right));
+        }
+    }
+    Ok(None)
+}
+
+/// 判断约束是否还有可能在区间盒中成立。求值遇到定义域边界时保留盒子
+/// 供后续细分；只有严格证明整个区间不满足约束才返回 false。
+fn constraints_possible(claim: &Claim, env: &BTreeMap<String, Iv>) -> Result<bool, String> {
+    for c in &claim.constraints {
+        let diff = Expr::sub(c.lhs.clone(), c.rhs.clone());
+        match eval_iv(&diff, env) {
+            Ok(v) if !relation_possible(c.rel, &v) => return Ok(false),
+            Ok(_) | Err(EvalErr::DomainViolation(_)) => {}
+            Err(EvalErr::Unsupported(msg)) => {
+                return Err(format!("约束区间求值不支持：{}", msg));
+            }
+            Err(EvalErr::Unbound(name)) => {
+                return Err(format!("约束变量未绑定：{}", name));
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn relation_possible(rel: Rel, v: &Iv) -> bool {
+    match rel {
+        Rel::Eq => v.contains_zero(),
+        Rel::Ne => !(v.lo == 0.0 && v.hi == 0.0),
+        Rel::Lt => v.lo < 0.0,
+        Rel::Le => v.lo <= 0.0,
+        Rel::Gt => v.hi > 0.0,
+        Rel::Ge => v.hi >= 0.0,
+    }
+}
+
+/// 整个区间盒都满足关系时返回 true；其他情况都需要尝试取样或细分。
+fn relation_all_holds(rel: Rel, v: &Iv) -> bool {
+    match rel {
+        Rel::Eq => v.lo == 0.0 && v.hi == 0.0,
+        Rel::Ne => matches!(v.sign(), Some(1) | Some(-1)),
+        Rel::Lt => v.hi < 0.0,
+        Rel::Le => v.hi <= 0.0,
+        Rel::Gt => v.lo > 0.0,
+        Rel::Ge => v.lo >= 0.0,
+    }
+}
+
+fn box_has_sort_point(ctx: &Ctx, names: &[String], bx: &[Iv]) -> bool {
+    names.iter().enumerate().all(|(i, n)| match ctx.sort_or_real(n) {
+        Sort::Real => true,
+        Sort::Int => bx[i].lo.ceil() <= bx[i].hi.floor(),
+        Sort::Nat => bx[i].lo.ceil().max(0.0) <= bx[i].hi.floor(),
+    })
+}
+
+fn widest_splittable_dim(bx: &[Iv], ctx: &Ctx, names: &[String]) -> Option<usize> {
+    bx.iter()
+        .enumerate()
+        .filter(|(i, v)| {
+            if !v.lo.is_finite() || !v.hi.is_finite() || v.lo >= v.hi {
+                return false;
+            }
+            let mid = v.lo / 2.0 + v.hi / 2.0;
+            if mid <= v.lo || mid >= v.hi {
+                return false;
+            }
+            match ctx.sort_or_real(&names[*i]) {
+                Sort::Real => true,
+                Sort::Int => v.lo.ceil() < v.hi.floor(),
+                Sort::Nat => v.lo.ceil().max(0.0) < v.hi.floor(),
+            }
+        })
+        .max_by(|(_, a), (_, b)| a.width().total_cmp(&b.width()))
+        .map(|(i, _)| i)
+}
+
+/// 判断区间是否构成严格违反
+fn violates_interval(rel: &Rel, fiv: &Iv) -> bool {
+    match rel {
+        Rel::Eq => matches!(fiv.sign(), Some(1) | Some(-1)),
+        Rel::Ne => fiv.lo == 0.0 && fiv.hi == 0.0,
+        Rel::Lt => fiv.lo >= 0.0,
+        Rel::Le => fiv.lo > 0.0,
+        Rel::Gt => fiv.hi <= 0.0,
+        Rel::Ge => fiv.hi < 0.0,
+    }
+}
+
+/// 盒子得分：|f|上界 × 宽度（越大越值得探索）
+fn box_score(diff: &Expr, names: &[String], bx: &[Iv]) -> f64 {
+    let env: BTreeMap<String, Iv> = names.iter().cloned().zip(bx.iter().copied()).collect();
+    match eval_iv(diff, &env) {
+        Ok(fiv) => {
+            let mag = fiv.lo.abs().max(fiv.hi.abs());
+            let width: f64 = bx.iter().map(|b| b.width()).sum();
+            mag * (1.0 + width)
+        }
+        Err(_) => 0.0,
+    }
+}
+
+fn pop_max(queue: &mut Vec<(f64, usize, Vec<Iv>)>) -> Option<(f64, usize, Vec<Iv>)> {
+    if queue.is_empty() {
+        return None;
+    }
+    let mut best = 0usize;
+    for i in 1..queue.len() {
+        if queue[i].0 > queue[best].0 {
+            best = i;
+        }
+    }
+    Some(queue.swap_remove(best))
+}
+
+fn split_box(bx: &[Iv], dim: usize) -> (Vec<Iv>, Vec<Iv>) {
+    let mut l = bx.to_vec();
+    let mut r = bx.to_vec();
+    let mid = bx[dim].lo / 2.0 + bx[dim].hi / 2.0;
+    l[dim] = Iv::new(bx[dim].lo, mid);
+    r[dim] = Iv::new(mid, bx[dim].hi);
+    (l, r)
+}
+
+/// 在盒子的中点取样，构造一个精确/区间反例
+fn sample_midpoint(
+    claim: &Claim,
+    ctx: &Ctx,
+    names: &[String],
+    bx: &[Iv],
+) -> Option<Found> {
+    let mut asg: Vec<(String, Rational)> = Vec::new();
+    for (i, n) in names.iter().enumerate() {
+        let mid = bx[i].lo / 2.0 + bx[i].hi / 2.0;
+        let q = match ctx.sort_or_real(n) {
+            Sort::Real => crate::interval::f64_to_rational(mid)?,
+            Sort::Int | Sort::Nat => {
+                let lower = if ctx.sort_or_real(n) == Sort::Nat {
+                    bx[i].lo.ceil().max(0.0)
+                } else {
+                    bx[i].lo.ceil()
+                };
+                let upper = bx[i].hi.floor();
+                if lower > upper || lower < i64::MIN as f64 || upper > i64::MAX as f64 {
+                    return None;
+                }
+                Rational::from_i64((mid.round().clamp(lower, upper)) as i64)
+            }
+        };
+        asg.push((n.clone(), q));
+    }
+    let renv: BTreeMap<String, Rational> = asg.iter().cloned().collect();
+    let env: BTreeMap<String, Iv> = asg
+        .iter()
+        .filter_map(|(n, q)| rational_to_iv(q).map(|iv| (n.clone(), iv)))
+        .collect();
+    if env.len() != asg.len() {
+        return None;
+    }
+
+    // 条件必须在精确赋值处成立。超越条件只接受区间能严格确认的情况。
+    for c in &claim.constraints {
+        let d = Expr::sub(c.lhs.clone(), c.rhs.clone());
+        match eval_exact(&d, &renv) {
+            Ok(q) if relation_holds_exact(c.rel, &q) => {}
+            Ok(_) => return None,
+            Err(_) => {
+                let v = eval_iv(&d, &env).ok()?;
+                if !relation_all_holds(c.rel, &v) {
+                    return None;
+                }
+            }
+        }
+    }
+
+    let (lhs, rhs) = match (eval_exact(&claim.lhs, &renv), eval_exact(&claim.rhs, &renv)) {
+        (Ok(lq), Ok(rq)) => {
+            let dv = &lq - &rq;
+            if relation_holds_exact(claim.rel, &dv) {
+                return None;
+            }
+            (rational_to_iv(&lq)?, rational_to_iv(&rq)?)
+        }
+        _ => {
+            let lv = eval_iv(&claim.lhs, &env).ok()?;
+            let rv = eval_iv(&claim.rhs, &env).ok()?;
+            let dv = lv.sub(&rv);
+            if !violates_interval(&claim.rel, &dv) {
+                return None;
+            }
+            (lv, rv)
+        }
+    };
+    let diff = lhs.sub(&rhs);
+    Some(Found { assignment: asg, lhs, rhs, diff })
+}
+
+fn relation_holds_exact(rel: Rel, d: &Rational) -> bool {
+    match rel {
+        Rel::Eq => d.is_zero(),
+        Rel::Ne => !d.is_zero(),
+        Rel::Lt => d.is_neg(),
+        Rel::Le => d.is_neg() || d.is_zero(),
+        Rel::Gt => d.is_pos(),
+        Rel::Ge => d.is_pos() || d.is_zero(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -834,5 +1148,76 @@ mod tests {
         let v = eval_iv(&e, &env(&[("x", 1)])).unwrap();
         assert!(v.lo <= 1.0 && v.hi >= 1.0);
         assert!(v.width() < 1e-9);
+    }
+
+    #[test]
+    fn adaptive_finds_counterexample() {
+        // x^2 = x 的反例（x=2 或分数）
+        let p = parse("x^2 = x").unwrap();
+        let f = search_counterexample_adaptive(&p.claim, &p.ctx, 2000).unwrap();
+        assert!(f.is_some());
+        let f = f.unwrap();
+        assert!(f.diff.sign().unwrap() != 0);
+    }
+
+    #[test]
+    fn adaptive_no_counterexample_for_identity() {
+        let p = parse("x^2 - 1 = (x-1)*(x+1)").unwrap();
+        let f = search_counterexample_adaptive(&p.claim, &p.ctx, 2000).unwrap();
+        assert!(f.is_none());
+    }
+
+    #[test]
+    fn adaptive_respects_domain() {
+        // 1/x = 2/x 在所有合法 x 上都是假命题；跨过 x=0 的盒子必须细分，
+        // 不能因为其中一部分超出定义域而整体丢掉。
+        let p = parse("1/x = 2/x").unwrap();
+        let f = search_counterexample_adaptive(&p.claim, &p.ctx, 3000).unwrap();
+        let f = f.expect("应在合法定义域中找到严格反例");
+        for (k, v) in &f.assignment {
+            assert!(!v.is_zero(), "变量 {} 不应取 0（定义域外）", k);
+        }
+    }
+
+    #[test]
+    fn adaptive_never_uses_fractional_integer_witness() {
+        // 连续区间 (0,1) 含有 x^2 > 1 的反例，但其中没有整数。
+        // Int 变量不得用分数采样伪造反例。
+        let p = parse("var n : Int n^2 > 1 where n > 0, n < 1").unwrap();
+        let f = search_counterexample_adaptive(&p.claim, &p.ctx, 3000).unwrap();
+        assert!(f.is_none(), "没有合法整数赋值时不能报告反例");
+    }
+
+    #[test]
+    fn adaptive_integer_witness_is_integral() {
+        let p = parse("var n : Int n^2 = 2").unwrap();
+        let f = search_counterexample_adaptive(&p.claim, &p.ctx, 3000)
+            .unwrap()
+            .expect("应找到整数反例");
+        let n = f.assignment.iter().find(|(name, _)| name == "n").unwrap();
+        assert!(n.1.is_integer(), "整数变量反例必须是整数：{}", n.1);
+    }
+
+    #[test]
+    fn adaptive_natural_witness_is_nonnegative_integer() {
+        let p = parse("var n : Nat n^2 = 2").unwrap();
+        let f = search_counterexample_adaptive(&p.claim, &p.ctx, 3000)
+            .unwrap()
+            .expect("应找到自然数反例");
+        let n = f.assignment.iter().find(|(name, _)| name == "n").unwrap();
+        assert!(n.1.is_integer(), "自然数变量反例必须是整数：{}", n.1);
+        assert!(!n.1.is_neg(), "自然数变量反例不能为负：{}", n.1);
+    }
+
+    #[test]
+    fn adaptive_finds_inequality_violation() {
+        // x^2 < 0 是假命题（x² 恒非负），应能找到反例（如 x=0 使 x²=0 不满足 <0）
+        let p = parse("x^2 < 0").unwrap();
+        let f = search_counterexample_adaptive(&p.claim, &p.ctx, 2000).unwrap();
+        assert!(f.is_some(), "x^2 < 0 是假命题，应能找到反例");
+        // 而 x^2 >= 0 是真命题，不应找到反例
+        let p2 = parse("x^2 >= 0").unwrap();
+        let f2 = search_counterexample_adaptive(&p2.claim, &p2.ctx, 2000).unwrap();
+        assert!(f2.is_none(), "x^2 >= 0 恒真，不应有反例");
     }
 }

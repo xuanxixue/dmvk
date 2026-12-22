@@ -10,6 +10,7 @@
 //!
 //! 规则：AI 只能提交输入字符串；Verdict 只能由 kernel 产出；内核不调用任何 AI 模型。
 
+pub mod algebra_trace;
 pub mod analysis;
 pub mod ast;
 pub mod bigint;
@@ -26,10 +27,13 @@ pub mod normalize;
 pub mod numbertheory;
 pub mod parser;
 pub mod poly;
+pub mod prooftrace;
 pub mod rational;
 pub mod refute;
+pub mod risch;
 pub mod server;
 pub mod sha256;
+pub mod sos;
 pub mod units;
 
 pub use cert::now_iso;

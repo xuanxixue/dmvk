@@ -137,7 +137,7 @@ fn verify_claim(input: &str, claim: &Claim, ctx: &Ctx, opts: &Options) -> Report
         Err(msg) => {
             steps.push(format!("lower: 失败 —— {}", msg));
             // 代数不可处理：只能靠反例
-            match refute::search_violation(claim, ctx, opts.max_points) {
+            match search_with_adaptive(claim, ctx, opts.max_points) {
                 Ok(Some(f)) => {
                     let ce = to_ce(&f);
                     (
@@ -209,8 +209,19 @@ fn verify_claim(input: &str, claim: &Claim, ctx: &Ctx, opts: &Options) -> Report
                                 d.nterms(),
                                 dr.nterms()
                             ));
+                            // SOS只接收未经有理交叉相乘或不透明重写的普通多项式。
+                            // 这样证书中的非负多项式就是命题两边的真实差。
+                            let sos_vt = if lo.rules.is_empty()
+                                && lo.opaque_notes.is_empty()
+                                && lo.lhs.den.as_constant().map(|q| q == Rational::one()).unwrap_or(false)
+                                && lo.rhs.den.as_constant().map(|q| q == Rational::one()).unwrap_or(false)
+                            {
+                                Some(&lo.vt)
+                            } else {
+                                None
+                            };
                             decide_algebraic(
-                                claim, ctx, opts, &dr, &miss_l, &miss_r, &mut steps,
+                                claim, ctx, opts, &dr, sos_vt, &miss_l, &miss_r, &mut steps,
                             )
                         }
                     }
@@ -305,6 +316,7 @@ fn decide_algebraic(
     ctx: &Ctx,
     opts: &Options,
     dr: &crate::poly::Poly,
+    sos_vt: Option<&crate::poly::VarTable>,
     miss_l: &BTreeSet<Cond>,
     miss_r: &BTreeSet<Cond>,
     steps: &mut Vec<String>,
@@ -360,7 +372,7 @@ fn decide_algebraic(
         Rel::Ne => {
             if dr.is_zero() {
                 // 恒等于零，与 Ne 矛盾
-                match refute::search_violation(claim, ctx, opts.max_points) {
+                match search_with_adaptive(claim, ctx, opts.max_points) {
                     Ok(Some(f)) => {
                         let ce = to_ce(&f);
                         (
@@ -407,6 +419,32 @@ fn decide_algebraic(
         }
 
         Rel::Lt | Rel::Le | Rel::Gt | Rel::Ge => {
+            // SOS给出的是非严格的全局下界，只用于 >= / <=。
+            // 严格不等式需要另有正下界，不能仅凭平方和证明。
+            if matches!(claim.rel, Rel::Ge | Rel::Le) {
+                if let Some(vt) = sos_vt {
+                    let target = if claim.rel == Rel::Ge {
+                        dr.clone()
+                    } else {
+                        dr.scale(&Rational::from_i64(-1))
+                    };
+                    if let Ok(proof) = crate::sos::prove_nonneg_univariate(&target, vt) {
+                        let detail = format!(
+                            "SOS精确证书：{}×{} 精确 Gram 矩阵；{}",
+                            proof.gram.len(), proof.gram.len(), proof.description
+                        );
+                        steps.push(detail.clone());
+                        return (
+                            Verdict::Certified,
+                            CertKind::SumOfSquares,
+                            format!("不等式由精确平方和证书证明：{}", proof.description),
+                            None,
+                            None,
+                            vec![],
+                        );
+                    }
+                }
+            }
             if let Some(c) = as_const {
                 let sgn = if c.is_zero() {
                     0i8
@@ -432,7 +470,7 @@ fn decide_algebraic(
                         vec![],
                     )
                 } else {
-                    match refute::search_violation(claim, ctx, opts.max_points) {
+                    match search_with_adaptive(claim, ctx, opts.max_points) {
                         Ok(Some(f)) => {
                             let ce = to_ce(&f);
                             (
@@ -475,7 +513,7 @@ fn try_refute(
     Option<(String, String)>,
     Vec<String>,
 ) {
-    match refute::search_violation(claim, ctx, opts.max_points) {
+    match search_with_adaptive(claim, ctx, opts.max_points) {
         Ok(Some(f)) => {
             let ce = to_ce(&f);
             let extra = vec![format!(
@@ -514,6 +552,19 @@ fn try_refute(
             vec![],
         ),
     }
+}
+
+/// 先运行确定性区间分支定界；未找到具体见证或不适用时，回退到现有有理网格搜索。
+/// 只有两种搜索都找不到时才返回 None，调用方仍将其视为 UNKNOWN。
+fn search_with_adaptive(
+    claim: &Claim,
+    ctx: &Ctx,
+    max_points: usize,
+) -> Result<Option<refute::Found>, String> {
+    if let Ok(Some(found)) = refute::search_counterexample_adaptive(claim, ctx, max_points) {
+        return Ok(Some(found));
+    }
+    refute::search_violation(claim, ctx, max_points)
 }
 
 fn fmt_asg(a: &[(String, Rational)]) -> String {
@@ -618,6 +669,20 @@ mod tests {
         assert_eq!(v("x^2 + 1 > 0").verdict, Verdict::Unknown);
         assert_eq!(v("1 < 2").verdict, Verdict::Exact);
         assert_eq!(v("2 < 1").verdict, Verdict::Refuted);
+    }
+
+    #[test]
+    fn sos_proves_nonnegative_polynomial_inequality() {
+        let r = v("x^2 + 1 >= 0");
+        assert_eq!(r.verdict, Verdict::Certified, "{}", r.headline);
+        assert_eq!(r.cert.kind, CertKind::SumOfSquares);
+        assert!(r.cert.steps.iter().any(|s| s.contains("SOS精确证书")));
+    }
+
+    #[test]
+    fn sos_does_not_prove_strict_inequality_without_positive_bound() {
+        let r = v("x^2 > 0");
+        assert_eq!(r.verdict, Verdict::Refuted, "{}", r.headline);
     }
 
     #[test]

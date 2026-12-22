@@ -364,6 +364,116 @@ fn cmd_ledger(verify_only: bool) -> i32 {
     }
 }
 
+/// 生成数学命题的推导轨迹（内核真实运算产生）
+fn cmd_trace(input: &str, use_lean: bool) {
+    let parsed = match dmvk::parser::parse(input) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("解析失败：{}", e);
+            return;
+        }
+    };
+    // 用内核下降为多项式，得到真实 Poly 对象
+    let lowered = match dmvk::normalize::lower_claim(&parsed.claim.lhs, &parsed.claim.rhs) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("无法生成代数轨迹（表达式不可代数化）：{}", e);
+            return;
+        }
+    };
+    // 用内核真实 Poly 构造轨迹
+    let trace = dmvk::algebra_trace::trace_polynomial_identity(
+        input,
+        &dmvk::normalize::canon(&parsed.claim.lhs),
+        &dmvk::normalize::canon(&parsed.claim.rhs),
+        &lowered.lhs.num,
+        &lowered.rhs.num,
+        &lowered.vt,
+    );
+    // 用内核判定填 verdict
+    let rep = kernel::verify(input, &Options { use_lean, max_points: 4000 });
+    let mut trace = trace;
+    trace.verdict = rep.verdict.name().to_string();
+
+    // 结构与哈希链完整性检查
+    let (ok, report) = trace.replay_verify();
+
+    println!("命题  : {}", input);
+    println!("记录判定: {}（此字段不由轨迹哈希链认证）", trace.verdict);
+    println!("轨迹  : {} 步（内核真实运算产生）", trace.steps.len());
+    println!("完整性: {}", if ok { "✓ 结构与哈希链一致" } else { "✗ 检查失败" });
+    println!("\n--- 推导轨迹 ---");
+    for line in &report {
+        println!("  {}", line);
+    }
+    println!("\n--- JSON（可保存后用 dmvk replay 复核）---");
+    println!("{}", trace.to_json());
+}
+
+/// 独立复核一个推导轨迹 JSON 的结构和哈希链（不重算数学结论）
+fn cmd_replay(path: &str) {
+    let text = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("读取失败：{}", e);
+            return;
+        }
+    };
+    let j = match dmvk::json::parse(&text) {
+        Ok(j) => j,
+        Err(e) => {
+            eprintln!("JSON 解析失败：{}", e);
+            return;
+        }
+    };
+    let claim = j.string("claim").unwrap_or_default();
+    let verdict = j.string("verdict").unwrap_or_default();
+    println!("轨迹命题: {}", claim);
+    println!("宣称判定: {}", verdict);
+    // 逐字段重建 TraceStep（只读取，不信任其 hash）
+    let mut steps = Vec::new();
+    if let Some(arr) = j.get("steps").and_then(|x| x.as_array()) {
+        for item in arr {
+            let g = |k: &str| item.string(k).unwrap_or_default();
+            let id = match item.get("step_id") {
+                Some(dmvk::json::Json::Num(n)) => n.parse::<usize>().unwrap_or(0),
+                _ => 0,
+            };
+            let kind = if g("kind") == "proof" {
+                dmvk::prooftrace::TraceKind::Proof
+            } else {
+                dmvk::prooftrace::TraceKind::Computation
+            };
+            let parents: Vec<usize> = match item.get("parent_steps").and_then(|x| x.as_array()) {
+                Some(arr) => arr.iter().filter_map(|v| match v {
+                    dmvk::json::Json::Num(n) => n.parse().ok(),
+                    _ => None,
+                }).collect(),
+                None => Vec::new(),
+            };
+            let conditions: Vec<String> = match item.get("conditions").and_then(|x| x.as_array()) {
+                Some(arr) => arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+                None => Vec::new(),
+            };
+            let mut step = dmvk::prooftrace::TraceStep::new(
+                id, kind, &g("operation"), &g("input_ast"), &g("output_ast"),
+                &g("rule_id"), conditions, &g("certificate"), parents, &g("prev_hash"),
+            );
+            // 用 JSON 里存的 hash 覆盖，以便 replay 能检测篡改
+            step.hash = g("hash");
+            steps.push(step);
+        }
+    }
+    let genesis = j.string("genesis").unwrap_or_default();
+    let trace = dmvk::prooftrace::Trace { claim, steps, verdict, genesis };
+    let (ok, report) = trace.replay_verify();
+    println!("\n--- 结构与哈希链检查结果 ---");
+    for line in &report {
+        println!("  {}", line);
+    }
+    println!("\n结论: {}", if ok { "✓ 结构与哈希链一致（不等同于数学证明或来源认证）" } else { "✗ 结构或哈希链检查失败" });
+}
+
 fn usage() {
     println!("DMVK 0.2.0 —— 确定性数学验证内核\n");
     println!("用法:");
@@ -377,6 +487,8 @@ fn usage() {
     println!("  dmvk spec                          打印能力边界与诚实性规则");
     println!("  dmvk check <证书.json>             独立复核证书（重跑比对判定与指纹）");
     println!("  dmvk latex \"<命题>\"               输出 LaTeX 格式证书");
+    println!("  dmvk trace \"<命题>\"               生成内核操作轨迹和哈希链");
+    println!("  dmvk replay <轨迹.json>            检查轨迹结构、命题链头与哈希链");
     println!("\n命题语法:");
     println!("  [var n : Int] <左式> <关系> <右式> [where <约束>, ...]");
     println!("  关系: = == != < <= > >=");
@@ -463,9 +575,37 @@ fn main() {
             }
         }
         "ledger" => cmd_ledger(args.iter().any(|a| a == "--verify-only")),
+        "trace" => {
+            let input = args.get(2).cloned().unwrap_or_default();
+            if input.trim().is_empty() {
+                eprintln!("用法：dmvk trace \"<命题>\"");
+                2
+            } else {
+                cmd_trace(input.trim(), use_lean);
+                0
+            }
+        }
+        "replay" => {
+            let path = args.get(2).cloned().unwrap_or_default();
+            if path.trim().is_empty() {
+                eprintln!("用法：dmvk replay <轨迹.json>");
+                2
+            } else {
+                cmd_replay(path.trim());
+                0
+            }
+        }
         "selftest" => cmd_selftest(use_lean),
         "lean" => {
             println!("Lean 4: {}", dmvk::lean::probe());
+            let mathlib = if dmvk::lean::mathlib_available() {
+                "可用（import Mathlib 实际编译通过）"
+            } else if dmvk::lean::mathlib_path().is_some() {
+                "路径存在，但 import Mathlib 编译未通过；不会启用 Mathlib 策略"
+            } else {
+                "未配置可加载的 Mathlib 构建目录"
+            };
+            println!("Mathlib: {}", mathlib);
             0
         }
         "mcp" => match dmvk::mcp::serve_stdio() {

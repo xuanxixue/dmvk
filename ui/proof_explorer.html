@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>DMVK · Proof Explorer — 轨迹完整性检查</title>
+<style>
+:root{
+  --bg:#0d1117;--panel:#161b22;--panel2:#1c2230;--line:#30363d;
+  --txt:#e6edf3;--sub:#8b949e;--acc:#58a6ff;--ok:#3fb950;--err:#f85149;
+  --warn:#d29922;--proof:#bc8cff;--calc:#39c5cf;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:"Segoe UI","Microsoft YaHei",system-ui,sans-serif;background:var(--bg);color:var(--txt);line-height:1.6}
+.wrap{max-width:1100px;margin:0 auto;padding:24px 20px 80px}
+header{display:flex;align-items:center;gap:12px;margin-bottom:6px}
+header .logo{width:40px;height:40px;border-radius:10px;background:linear-gradient(135deg,var(--acc),var(--proof));display:flex;align-items:center;justify-content:center;font-size:20px;font-weight:700}
+h1{font-size:20px}
+.sub{color:var(--sub);font-size:13px;margin:4px 0 20px}
+.notice{background:rgba(63,185,80,.08);border:1px solid var(--ok);border-radius:10px;padding:12px 16px;font-size:13px;margin-bottom:18px}
+.notice b{color:var(--ok)}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:20px;margin-bottom:16px}
+.card h2{font-size:15px;margin-bottom:10px}
+textarea{width:100%;min-height:120px;background:var(--panel2);border:1px solid var(--line);color:var(--txt);padding:12px;border-radius:8px;font-family:Consolas,monospace;font-size:12px;outline:none;resize:vertical}
+textarea:focus{border-color:var(--acc)}
+button{background:linear-gradient(135deg,var(--acc),var(--proof));color:#fff;border:none;padding:10px 20px;border-radius:8px;font-size:14px;font-weight:600;cursor:pointer;font-family:inherit;margin-top:10px}
+button:hover{filter:brightness(1.1)}
+button.ghost{background:var(--panel2);border:1px solid var(--line)}
+.row{display:flex;gap:10px;flex-wrap:wrap}
+.meta{display:flex;gap:16px;flex-wrap:wrap;font-size:13px;color:var(--sub);margin-top:14px;padding-top:14px;border-top:1px solid var(--line)}
+.meta b{color:var(--txt)}
+.badge{display:inline-block;padding:2px 10px;border-radius:12px;font-size:11px;font-weight:600}
+.badge.ok{background:rgba(63,185,80,.15);color:var(--ok);border:1px solid var(--ok)}
+.badge.err{background:rgba(248,81,73,.15);color:var(--err);border:1px solid var(--err)}
+.badge.proof{background:rgba(188,140,255,.15);color:var(--proof);border:1px solid var(--proof)}
+.badge.calc{background:rgba(57,197,207,.15);color:var(--calc);border:1px solid var(--calc)}
+.step{background:var(--panel2);border:1px solid var(--line);border-left:3px solid var(--calc);border-radius:8px;padding:14px 16px;margin-bottom:10px}
+.step.proof{border-left-color:var(--proof)}
+.step-head{display:flex;align-items:center;gap:10px;margin-bottom:10px;flex-wrap:wrap}
+.step-id{font-family:Consolas,monospace;color:var(--sub);font-size:12px}
+.step-op{font-weight:600;font-size:14px}
+.step-rule{font-family:Consolas,monospace;font-size:11px;color:var(--acc);background:rgba(88,166,255,.1);padding:2px 8px;border-radius:6px}
+.transform{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-family:Consolas,monospace;font-size:14px;margin:8px 0}
+.ast{background:var(--bg);border:1px solid var(--line);padding:6px 10px;border-radius:6px;word-break:break-all}
+.arrow{color:var(--sub)}
+.detail{font-size:12px;color:var(--sub);margin-top:8px}
+.detail-label{color:var(--txt);font-weight:600}
+.hash{font-family:Consolas,monospace;font-size:10px;color:var(--sub);word-break:break-all;margin-top:6px}
+.hash.ok::before{content:"✓ ";color:var(--ok)}
+.hash.bad::before{content:"✗ ";color:var(--err)}
+.controls{display:flex;gap:8px;align-items:center;margin-bottom:14px}
+.controls button{margin-top:0;padding:7px 14px;font-size:12px}
+.progress{color:var(--sub);font-size:13px}
+.chain{font-family:Consolas,monospace;font-size:11px;color:var(--sub);background:var(--bg);padding:10px;border-radius:6px;margin-top:10px;word-break:break-all}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <div class="logo">P</div>
+  <div><h1>DMVK · Proof Explorer</h1></div>
+</header>
+<div class="sub">数学内核轨迹可视化 · 只读记录，检查结构与哈希链一致性</div>
+
+<div class="notice">
+  <b>诚实性说明：</b>本页展示轨迹中的 AST、规则、证书字段和哈希。页面只检查命题链头、步骤结构与哈希链；
+  <b>不重新证明数学变换，也不认证 JSON 来源</b>。
+</div>
+
+<div class="card">
+  <h2>载入轨迹</h2>
+  <div class="sub" style="margin:0 0 8px">粘贴 <code>dmvk trace "&lt;命题&gt;"</code> 输出的 JSON（从 <code>{</code> 开始到结尾），或点"载入示例"。</div>
+  <textarea id="jsonInput" placeholder='{"claim":"...","verdict":"...","steps":[...]}'></textarea>
+  <div class="row">
+    <button id="loadBtn">载入并复核</button>
+    <button class="ghost" id="demoBtn">载入示例</button>
+    <button class="ghost" id="clearBtn">清空</button>
+  </div>
+</div>
+
+<div id="resultArea" style="display:none">
+  <div class="card">
+    <h2>轨迹概览</h2>
+    <div class="meta" id="meta"></div>
+    <div class="chain" id="chainView"></div>
+  </div>
+  <div class="card">
+    <h2>推导轨迹（逐步）</h2>
+    <div class="controls">
+      <button id="prevBtn">← 上一步</button>
+      <span class="progress" id="progress"></span>
+      <button id="nextBtn">下一步 →</button>
+      <button class="ghost" id="showAllBtn">显示全部</button>
+    </div>
+    <div id="stepsView"></div>
+  </div>
+</div>
+</div>
+
+<script>
+// 示例轨迹（来自 dmvk trace "(x+1)(x-1)=x^2-1" 真实输出）
+const DEMO = {"claim":"(x+1)*(x-1) = x^2-1","verdict":"EXACT","genesis":"3fb8b309ff078085e77c9ad7031908693916de26bbc5ad60a6c8d77e72a66941","steps":[{"step_id":0,"kind":"computation","operation":"parse","input_ast":"(x+1)*(x-1) = x^2-1","output_ast":"((1+x)*(x-1))","rule_id":"parse_to_poly","conditions":[],"certificate":"词法+语法分析成功，下降为多元多项式（kernel 真实执行）","parent_steps":[],"prev_hash":"3fb8b309ff078085e77c9ad7031908693916de26bbc5ad60a6c8d77e72a66941","hash":"cd728b4485e7f66f02d63d5f955c8c0902c8571920fa97c9a4fe45b07a170b29"},{"step_id":1,"kind":"computation","operation":"subtract_rhs","input_ast":"((1+x)*(x-1))","output_ast":"((1+x)*(x-1)) - (((x^2)-1)) = 0","rule_id":"poly_sub","conditions":[],"certificate":"多项式减法逐项相减：左 2 项，右 2 项，差 0 项","parent_steps":[0],"prev_hash":"cd728b4485e7f66f02d63d5f955c8c0902c8571920fa97c9a4fe45b07a170b29","hash":"9cd279c991376a6e38176d01fcb28c15a136e04a36a7fddeac5ef3fe0c50ab09"},{"step_id":2,"kind":"computation","operation":"canonicalize","input_ast":"((1+x)*(x-1)) - (((x^2)-1)) = 0","output_ast":"0","rule_id":"poly_canonical_form","conditions":[],"certificate":"内核规范化：单项式按字典序排列并合并同类项（左 2 项 → 标准形）","parent_steps":[1],"prev_hash":"9cd279c991376a6e38176d01fcb28c15a136e04a36a7fddeac5ef3fe0c50ab09","hash":"6e45c72e83b7475bf016abb6e2d29750f67f869d8196ae3f9e9ffb4e310772a7"},{"step_id":3,"kind":"proof","operation":"check_zero","input_ast":"0","output_ast":"差为零 → 多项式环中恒等","rule_id":"zero_ideal_membership","conditions":[],"certificate":"内核检查：差的 0 个单项式系数是否全为零 → 是","parent_steps":[1,2],"prev_hash":"6e45c72e83b7475bf016abb6e2d29750f67f869d8196ae3f9e9ffb4e310772a7","hash":"24e9f10738f3765788da75479253bf098ef91ba89ed02759f64b68f01053f6ef"}]};
+
+let trace=null, cur=0, showAll=false;
+
+// 前端重算哈希（与内核同算法：SHA-256 via crypto.subtle）
+async function sha256hex(s){
+  const buf=await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
+  return Array.from(new Uint8Array(buf)).map(b=>b.toString(16).padStart(2,'0')).join('');
+}
+function stepPayload(st){
+  return [st.step_id,st.kind,st.operation,st.input_ast,st.output_ast,st.rule_id,
+    (st.conditions||[]).join(','),st.certificate,(st.parent_steps||[]).join(','),st.prev_hash].join('|');
+}
+
+async function load(){
+  const raw=document.getElementById('jsonInput').value.trim();
+  if(!raw){alert('请先粘贴轨迹 JSON');return;}
+  try{trace=JSON.parse(raw);}catch(e){alert('JSON 解析失败：'+e.message);return;}
+  if(!trace||typeof trace!=='object'||typeof trace.claim!=='string'||typeof trace.verdict!=='string'||
+     typeof trace.genesis!=='string'||!Array.isArray(trace.steps)||trace.steps.length===0||
+     !/^[0-9a-f]{64}$/i.test(trace.genesis)){alert('不是有效的轨迹 JSON');return;}
+  for(let i=0;i<trace.steps.length;i++){
+    const s=trace.steps[i];
+    if(!s||!Number.isInteger(s.step_id)||!['proof','computation'].includes(s.kind)||
+       typeof s.hash!=='string'||!/^[0-9a-f]{64}$/i.test(s.hash)||typeof s.prev_hash!=='string'||
+       typeof s.operation!=='string'||typeof s.input_ast!=='string'||typeof s.output_ast!=='string'||
+       typeof s.rule_id!=='string'||typeof s.certificate!=='string'||!s.certificate||
+       !Array.isArray(s.conditions)||s.conditions.some(x=>typeof x!=='string')||
+       !Array.isArray(s.parent_steps)||s.parent_steps.some(p=>!Number.isInteger(p)||p<0||p>=i)){
+      alert('第 '+(i+1)+' 步格式或依赖关系无效');return;
+    }
+  }
+  cur=0;showAll=false;
+  await render();
+}
+
+function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
+
+async function render(){
+  const st=trace.steps;
+  // 校验命题链头、步骤结构与哈希
+  let chainOk=await sha256hex('dmvk-trace-genesis|'+trace.claim)===trace.genesis;
+  let expected=trace.genesis;
+  const hashChecks=[];
+  for(let i=0;i<st.length;i++){
+    const s=st[i];
+    const real=await sha256hex(stepPayload(s));
+    const structural=s.step_id===i&&typeof s.certificate==='string'&&s.certificate.length>0&&
+      Array.isArray(s.conditions)&&Array.isArray(s.parent_steps)&&
+      s.parent_steps.every(p=>Number.isInteger(p)&&p>=0&&p<i);
+    const ok=(real===s.hash && s.prev_hash===expected && structural);
+    hashChecks.push(ok);
+    if(!ok)chainOk=false;
+    expected=s.hash;
+  }
+  // meta
+  document.getElementById('meta').innerHTML=
+    '<span>命题：<b>'+esc(trace.claim)+'</b></span>'+
+    '<span>记录判定：<b>'+esc(trace.verdict)+'</b>（未由轨迹链认证）</span>'+
+    '<span>步数：<b>'+st.length+'</b></span>'+
+    '<span>完整性：<span class="badge '+(chainOk?'ok':'err')+'">'+(chainOk?'✓ 结构与哈希链一致':'✗ 链头、结构或哈希链不一致')+'</span></span>';
+  // chain view
+  document.getElementById('chainView').innerHTML='链头 '+esc(trace.genesis)+' → '+st.map(s=>esc(s.hash.slice(0,12))).join(' → ');
+  document.getElementById('resultArea').style.display='block';
+  // steps
+  const view=document.getElementById('stepsView');
+  const indices=showAll?st.map((_,i)=>i):[cur];
+  view.innerHTML=indices.map(i=>{
+    const s=st[i];
+    const isProof=s.kind==='proof';
+    return '<div class="step '+(isProof?'proof':'')+'">'+
+      '<div class="step-head">'+
+        '<span class="step-id">STEP '+String(s.step_id).padStart(2,'0')+'</span>'+
+        '<span class="badge '+(isProof?'proof':'calc')+'">'+(isProof?'证明轨迹':'计算轨迹')+'</span>'+
+        '<span class="step-op">'+esc(s.operation)+'</span>'+
+        '<span class="step-rule">规则: '+esc(s.rule_id)+'</span>'+
+      '</div>'+
+      '<div class="transform"><span class="ast">'+esc(s.input_ast)+'</span><span class="arrow">→</span><span class="ast">'+esc(s.output_ast)+'</span></div>'+
+      '<div class="detail"><span class="detail-label">变换依据：</span>'+esc(s.certificate)+'</div>'+
+      (s.conditions&&s.conditions.length?'<div class="detail"><span class="detail-label">适用条件：</span>'+esc(s.conditions.join('；'))+'</div>':'')+
+      (s.parent_steps&&s.parent_steps.length?'<div class="detail"><span class="detail-label">依赖步骤：</span>'+s.parent_steps.map(p=>'#'+p).join('、')+'</div>':'')+
+      '<div class="hash '+(hashChecks[i]?'ok':'bad')+'">hash: '+esc(s.hash)+' | prev: '+esc(s.prev_hash)+'</div>'+
+    '</div>';
+  }).join('');
+  document.getElementById('progress').textContent=(cur+1)+' / '+st.length;
+}
+
+document.getElementById('loadBtn').onclick=load;
+document.getElementById('demoBtn').onclick=()=>{document.getElementById('jsonInput').value=JSON.stringify(DEMO);load();};
+document.getElementById('clearBtn').onclick=()=>{document.getElementById('jsonInput').value='';document.getElementById('resultArea').style.display='none';trace=null;};
+document.getElementById('prevBtn').onclick=()=>{if(trace&&cur>0){cur--;showAll=false;render();}};
+document.getElementById('nextBtn').onclick=()=>{if(trace&&cur<trace.steps.length-1){cur++;showAll=false;render();}};
+document.getElementById('showAllBtn').onclick=()=>{if(trace){showAll=!showAll;render();}};
+
+// 自动载入示例
+document.getElementById('jsonInput').value=JSON.stringify(DEMO);
+load();
+</script>
+</body>
+</html>

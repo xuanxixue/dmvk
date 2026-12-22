@@ -15,6 +15,31 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+/// 为命题生成推导轨迹并返回 JSON（与 CLI `trace` 同源，共用内核真实运算）。
+/// 前端只读此 JSON，绝不反向生成结论。
+fn trace_for(input: &str, use_lean: bool) -> Result<String, String> {
+    let parsed = crate::parser::parse(input).map_err(|e| format!("解析失败：{}", e))?;
+    let lowered = crate::normalize::lower_claim(&parsed.claim.lhs, &parsed.claim.rhs)
+        .map_err(|e| format!("无法生成代数轨迹（表达式不可代数化）：{}", e))?;
+    let trace = crate::algebra_trace::trace_polynomial_identity(
+        input,
+        &crate::normalize::canon(&parsed.claim.lhs),
+        &crate::normalize::canon(&parsed.claim.rhs),
+        &lowered.lhs.num,
+        &lowered.rhs.num,
+        &lowered.vt,
+    );
+    let rep = kernel::verify(input, &Options { use_lean, max_points: 4000 });
+    let mut trace = trace;
+    trace.verdict = rep.verdict.name().to_string();
+    let (ok, _report) = trace.replay_verify();
+    Ok(format!(
+        "{{\"ok\":{},\"trace\":{}}}",
+        ok,
+        trace.to_json()
+    ))
+}
+
 const MAX_BODY: usize = 64 * 1024;
 const MAX_HEADER: usize = 16 * 1024;
 
@@ -118,16 +143,11 @@ fn handle(mut s: TcpStream, st: &State) -> Result<(), String> {
             });
             respond(&mut s, 200, "text/html; charset=utf-8", &ui)
         }
-        ("GET", "/calculator") | ("GET", "/calculator.html") => {
-            // 科研计算器：与 index.html 同目录的 calculator.html
-            let calc_path = st
-                .cfg
-                .ui_path
-                .parent()
-                .map(|d| d.join("calculator.html"))
-                .unwrap_or_else(|| PathBuf::from("calculator.html"));
-            let ui = std::fs::read(&calc_path).unwrap_or_else(|_| {
-                b"<h1>calculator.html missing</h1>".to_vec()
+        ("GET", "/calculator") | ("GET", "/calculator.html")
+        | ("GET", "/proof") | ("GET", "/proof_explorer.html") => {
+            // 统一入口：所有子功能已合并进 index.html，旧路径重定向回首页
+            let ui = std::fs::read(&st.cfg.ui_path).unwrap_or_else(|_| {
+                b"<h1>UI file missing</h1>".to_vec()
             });
             respond(&mut s, 200, "text/html; charset=utf-8", &ui)
         }
@@ -202,6 +222,35 @@ fn handle(mut s: TcpStream, st: &State) -> Result<(), String> {
                 rec_json
             );
             respond(&mut s, 200, "application/json", j.as_bytes())
+        }
+        ("POST", "/trace") => {
+            let text = String::from_utf8_lossy(&body).to_string();
+            let input = match extract_json_string(&text, "input") {
+                Some(v) => v,
+                None => {
+                    return respond(
+                        &mut s,
+                        400,
+                        "application/json",
+                        br#"{"error":"missing input field"}"#,
+                    )
+                }
+            };
+            if input.len() > crate::parser::MAX_INPUT_BYTES {
+                return respond(
+                    &mut s,
+                    400,
+                    "application/json",
+                    br#"{"error":"input too large"}"#,
+                );
+            }
+            match trace_for(&input, st.cfg.opts.use_lean) {
+                Ok(j) => respond(&mut s, 200, "application/json", j.as_bytes()),
+                Err(e) => {
+                    let j = format!("{{\"ok\":false,\"error\":{}}}", crate::cert::jstr(&e));
+                    respond(&mut s, 200, "application/json", j.as_bytes())
+                }
+            }
         }
         _ => respond(&mut s, 404, "application/json", br#"{"error":"not found"}"#),
     }

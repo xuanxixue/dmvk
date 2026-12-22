@@ -78,6 +78,8 @@ pub enum CertKind {
     Counterexample,
     /// 数值证书：严格区间包络
     NumericBound,
+    /// 精确平方和分解：展开后逐项等于目标多项式
+    SumOfSquares,
     /// 条件成立：仅在补充定义域条件下成立
     DomainConditional,
     /// Lean 4 内核检查通过
@@ -92,6 +94,7 @@ impl CertKind {
             CertKind::AlgebraicIdentity => "AlgebraicIdentity",
             CertKind::Counterexample => "Counterexample",
             CertKind::NumericBound => "NumericBound",
+            CertKind::SumOfSquares => "SumOfSquares",
             CertKind::DomainConditional => "DomainConditional",
             CertKind::LeanProof => "LeanProof",
             CertKind::Inconclusive => "Inconclusive",

@@ -179,6 +179,10 @@ pub fn solve_polynomial(e: &Expr, var: &str) -> Result<Vec<Rational>, String> {
 
 /// 符号积分（基本规则）。返回 None 表示不在支持范围内。
 pub fn integrate(e: &Expr, var: &str) -> Option<Expr> {
+    integrate_basic(e, var).or_else(|| crate::risch::integrate_expr(e, var).ok())
+}
+
+fn integrate_basic(e: &Expr, var: &str) -> Option<Expr> {
     match e {
         Expr::Num(_) => Some(Expr::mul(e.clone(), Expr::sym(var))),
         Expr::Sym(s) if s == var => {
@@ -222,7 +226,10 @@ pub fn integrate(e: &Expr, var: &str) -> Option<Expr> {
                     ));
                 }
                 if n == -1 {
-                    return Some(Expr::call("ln", vec![Expr::sym(var)]));
+                    return Some(Expr::call(
+                        "ln",
+                        vec![Expr::call("abs", vec![Expr::sym(var)])],
+                    ));
                 }
                 let np = n + 1;
                 let den = Rational::new(BigInt::from_i64(np), BigInt::one()).ok()?;
@@ -248,12 +255,15 @@ pub fn integrate(e: &Expr, var: &str) -> Option<Expr> {
         Expr::Div(a, b) => {
             // ∫ 1/x dx
             if **a == Expr::num(1) && **b == Expr::Sym(var.to_string()) {
-                return Some(Expr::call("ln", vec![Expr::sym(var)]));
+                return Some(Expr::call(
+                    "ln",
+                    vec![Expr::call("abs", vec![Expr::sym(var)])],
+                ));
             }
             let k = crate::refute::const_rational(b)?;
             if k.is_integer() && !k.is_zero() {
                 let inner = integrate(a, var)?;
-                return Some(Expr::div(inner, Expr::Num(k.recip().ok()?)));
+                return Some(Expr::mul(inner, Expr::Num(k.recip().ok()?)));
             }
             None
         }
@@ -298,16 +308,7 @@ fn env_to_iv(env: &BTreeMap<String, Rational>) -> BTreeMap<String, crate::interv
 /// 验证积分结果：对结果求导，与原式比较（交给 kernel 判定）
 pub fn verify_integral(original: &Expr, var: &str) -> Result<bool, String> {
     let anti = integrate(original, var).ok_or("积分不在支持范围")?;
-    let d = calculus::diff(&anti, var)?;
-    let claim = format!("{} = {}", d.expr, original);
-    let rep = crate::kernel::verify(
-        &claim,
-        &crate::kernel::Options { use_lean: false, max_points: 2000 },
-    );
-    Ok(matches!(
-        rep.verdict,
-        crate::kernel::Verdict::Exact | crate::kernel::Verdict::Proven
-    ))
+    Ok(crate::risch::verify_candidate(original, &anti, var).is_ok())
 }
 
 #[cfg(test)]
@@ -385,7 +386,18 @@ mod tests {
     #[test]
     fn integrate_reciprocal() {
         let anti = integrate(&ex("1/x"), "x").unwrap();
-        assert_eq!(anti.to_string(), "ln(x)");
+        assert_eq!(anti.to_string(), "ln(abs(x))");
+        assert!(verify_integral(&ex("1/x"), "x").unwrap());
+        // ln|x| is real on both components of the original domain x != 0.
+        let abs_x = Expr::call("abs", vec![Expr::sym("x")]);
+        assert_eq!(crate::refute::eval_exact(&abs_x, &env_one("x", &r(-1))).unwrap(),
+            Rational::from_i64(1));
+    }
+
+    #[test]
+    fn integrate_repeated_rational_pole() {
+        let f = ex("x/(x-1)^2");
+        assert!(verify_integral(&f, "x").unwrap());
     }
 
     #[test]
