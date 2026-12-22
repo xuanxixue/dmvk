@@ -49,6 +49,65 @@ pub fn lean_binary() -> Option<String> {
     None
 }
 
+/// Mathlib 的 olean 根目录（通过 DMVK_MATHLIB 环境变量配置）。
+///
+/// 该目录应包含 `Mathlib.olean` 或 `Mathlib/` 子目录（即 lake 构建产物
+/// `.lake/build/lib` 或预编译 cache 解压后的根）。找不到返回 None——
+/// 此时 DMVK 严格降级到核心库策略，绝不伪造 PROVEN。
+pub fn mathlib_path() -> Option<String> {
+    if let Ok(p) = std::env::var("DMVK_MATHLIB") {
+        let path = std::path::Path::new(&p);
+        if path.exists() {
+            // 确认是真的 Mathlib 根：含 Mathlib.olean 或 Mathlib/ 目录
+            let has_olean = path.join("Mathlib.olean").exists();
+            let has_dir = path.join("Mathlib").is_dir();
+            if has_olean || has_dir {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// 探测 Mathlib 是否真正可用：用 lean 内核编译一句 `import Mathlib`。
+/// 只有实际编译通过才返回 true——不靠路径猜测，杜绝误报 PROVEN。
+pub fn mathlib_available() -> bool {
+    let bin = match lean_binary() {
+        Some(b) => b,
+        None => return false,
+    };
+    let ml = match mathlib_path() {
+        Some(m) => m,
+        None => return false,
+    };
+    let dir = std::env::temp_dir().join(format!("dmvk_ml_probe_{}", std::process::id()));
+    if std::fs::create_dir_all(&dir).is_err() {
+        return false;
+    }
+    let file = dir.join("probe.lean");
+    if std::fs::write(&file, "import Mathlib\n#check Nat.add_comm\n").is_err() {
+        return false;
+    }
+    let out = Command::new(&bin)
+        .arg(&file)
+        .env("LEAN_PATH", &ml)
+        .output();
+    let ok = match out {
+        Ok(o) => {
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            );
+            o.status.success() && !combined.contains("error:")
+        }
+        Err(_) => false,
+    };
+    let _ = std::fs::remove_file(&file);
+    let _ = std::fs::remove_dir(&dir);
+    ok
+}
+
 #[derive(Clone, Debug)]
 pub struct LeanResult {
     /// 是否通过内核检查
@@ -226,7 +285,7 @@ fn collect_vars(claim: &Claim) -> Result<BTreeMap<String, String>, String> {
 }
 
 /// 生成 Lean 源码。`tactic` 是要尝试的证明策略。
-fn build_source(claim: &Claim, tactic: &str, use_int: bool) -> Result<String, String> {
+fn build_source(claim: &Claim, tactic: &str, use_int: bool, use_mathlib: bool) -> Result<String, String> {
     let vars = collect_vars(claim)?;
     let (l, li) = match translate(&claim.lhs, &vars) {
         Translatable::Ok(s, i) => (s, i),
@@ -236,8 +295,8 @@ fn build_source(claim: &Claim, tactic: &str, use_int: bool) -> Result<String, St
         Translatable::Ok(s, i) => (s, i),
         Translatable::Unsupported(m) => return Err(m),
     };
-    if !use_int && (!li || !ri) {
-        return Err("含分数系数，核心库策略不适用".into());
+    if !use_int && (!li || !ri) && !use_mathlib {
+        return Err("含分数系数，核心库策略不适用（需 Mathlib）".into());
     }
 
     let ty = if use_int { "Int" } else { "Rat" };
@@ -249,8 +308,15 @@ fn build_source(claim: &Claim, tactic: &str, use_int: bool) -> Result<String, St
     };
 
     // 两侧都显式标注类型，避免无变量时类型无法推断
+    // 有 Mathlib 时显式 import，才能用 ring/norm_num/field_simp
+    let import_line = if use_mathlib {
+        "import Mathlib\n"
+    } else {
+        ""
+    };
     Ok(format!(
-        "-- 由 DMVK 生成，交由 Lean 4 内核独立检查\ntheorem dmvk_thm {} : ({} : {}) {} ({} : {}) := by {}\n",
+        "{}-- 由 DMVK 生成，交由 Lean 4 内核独立检查\ntheorem dmvk_thm {} : ({} : {}) {} ({} : {}) := by {}\n",
+        import_line,
         binder_str,
         l,
         ty,
@@ -262,7 +328,7 @@ fn build_source(claim: &Claim, tactic: &str, use_int: bool) -> Result<String, St
 }
 
 /// 运行 lean 检查单个源码文件
-fn run_lean(bin: &str, source: &str) -> Result<(bool, String), String> {
+fn run_lean(bin: &str, source: &str, mathlib: Option<&str>) -> Result<(bool, String), String> {
     let dir = std::env::temp_dir().join(format!("dmvk_lean_{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建临时目录失败：{}", e))?;
     let file = dir.join("check.lean");
@@ -271,10 +337,12 @@ fn run_lean(bin: &str, source: &str) -> Result<(bool, String), String> {
         f.write_all(source.as_bytes())
             .map_err(|e| format!("写入失败：{}", e))?;
     }
-    let out = Command::new(bin)
-        .arg(&file)
-        .output()
-        .map_err(|e| format!("调用 lean 失败：{}", e))?;
+    let mut cmd = Command::new(bin);
+    cmd.arg(&file);
+    if let Some(ml) = mathlib {
+        cmd.env("LEAN_PATH", ml);
+    }
+    let out = cmd.output().map_err(|e| format!("调用 lean 失败：{}", e))?;
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     let combined = format!("{}{}", stdout, stderr);
@@ -298,31 +366,40 @@ pub fn prove(claim: &Claim) -> LeanResult {
         None => return LeanResult::fail("未找到 lean 可执行文件（设置 DMVK_LEAN）"),
     };
 
-    // 策略顺序按 Lean 4.37.1 核心库的实测能力排列：
-    //   omega  —— 整数线性算术（可处理符号变量）
-    //   simp   —— 基础重写
-    //   decide —— 仅对闭项（无自由变量）有效
-    //   rfl    —— 定义性相等
-    // 注：ring / norm_num / field_simp 属于 Mathlib，本环境未安装，
-    //     因此非线性多项式恒等式无法由 Lean 复核——系统会如实报告"未通过"。
-    let tactics_int = ["omega", "simp", "decide", "rfl"];
-    let tactics_rat = ["simp", "rfl"];
+    // 探测 Mathlib：只有真实编译通过 `import Mathlib` 才启用增强策略。
+    // 探测失败则严格降级到核心库策略，绝不伪造 PROVEN。
+    let ml = mathlib_path();
+    let use_mathlib = ml.is_some() && mathlib_available();
+    let ml_ref = ml.as_deref();
+
+    // 核心库策略（始终可用）
+    //   omega  —— 整数线性算术；simp —— 基础重写；decide —— 闭项；rfl —— 定义性相等
+    // Mathlib 策略（仅探测通过时）：ring/norm_num/field_simp —— 非线性多项式与有理函数
+    let tactics_int_core = ["omega", "simp", "decide", "rfl"];
+    let tactics_rat_core = ["simp", "rfl"];
+    let tactics_int_ml = ["ring", "norm_num", "omega", "simp", "field_simp", "rfl"];
+    let tactics_rat_ml = ["ring", "norm_num", "field_simp", "simp", "rfl"];
 
     let mut last_src = String::new();
     let mut last_out = String::new();
 
     for use_int in [true, false] {
-        let tactics: &[&str] = if use_int { &tactics_int } else { &tactics_rat };
+        let tactics: &[&str] = if use_mathlib {
+            if use_int { &tactics_int_ml } else { &tactics_rat_ml }
+        } else {
+            if use_int { &tactics_int_core } else { &tactics_rat_core }
+        };
         for t in tactics {
-            let src = match build_source(claim, t, use_int) {
+            let src = match build_source(claim, t, use_int, use_mathlib) {
                 Ok(s) => s,
                 Err(_) => continue,
             };
-            match run_lean(&bin, &src) {
+            match run_lean(&bin, &src, ml_ref) {
                 Ok((true, out)) => {
+                    let lib = if use_mathlib { "Mathlib" } else { "核心库" };
                     return LeanResult {
                         ok: true,
-                        tactic: format!("{} ({})", t, if use_int { "Int" } else { "Rat" }),
+                        tactic: format!("{} ({}, {})", t, if use_int { "Int" } else { "Rat" }, lib),
                         source: src,
                         output: out,
                         reason: String::new(),
@@ -342,7 +419,11 @@ pub fn prove(claim: &Claim) -> LeanResult {
         tactic: String::new(),
         source: last_src,
         output: last_out,
-        reason: "所有核心库策略均未通过内核检查".to_string(),
+        reason: if use_mathlib {
+            "所有策略（含 Mathlib）均未通过内核检查".to_string()
+        } else {
+            "所有核心库策略均未通过内核检查（未启用 Mathlib）".to_string()
+        },
     }
 }
 
@@ -387,7 +468,7 @@ pub fn check_counterexample(
         "-- 由 DMVK 生成：独立复核反例\ntheorem dmvk_ce : ({} : {}) {} ({} : {}) := by {}\n",
         ls, ty, neg_rel, rs, ty, tactic
     );
-    match run_lean(&bin, &src) {
+    match run_lean(&bin, &src, None) {
         Ok((true, out)) => LeanResult {
             ok: true,
             tactic: tactic.to_string(),
@@ -488,7 +569,7 @@ mod tests {
     #[test]
     fn source_generation() {
         let p = parse("2 + 3 = 5").unwrap();
-        let src = build_source(&p.claim, "decide", true).unwrap();
+        let src = build_source(&p.claim, "decide", true, false).unwrap();
         assert!(src.contains("decide"));
         assert!(src.contains("Int"));
     }

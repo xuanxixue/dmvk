@@ -118,6 +118,19 @@ fn handle(mut s: TcpStream, st: &State) -> Result<(), String> {
             });
             respond(&mut s, 200, "text/html; charset=utf-8", &ui)
         }
+        ("GET", "/calculator") | ("GET", "/calculator.html") => {
+            // 科研计算器：与 index.html 同目录的 calculator.html
+            let calc_path = st
+                .cfg
+                .ui_path
+                .parent()
+                .map(|d| d.join("calculator.html"))
+                .unwrap_or_else(|| PathBuf::from("calculator.html"));
+            let ui = std::fs::read(&calc_path).unwrap_or_else(|_| {
+                b"<h1>calculator.html missing</h1>".to_vec()
+            });
+            respond(&mut s, 200, "text/html; charset=utf-8", &ui)
+        }
         ("GET", "/health") => {
             let lean = crate::lean::probe();
             let n = st.ledger.lock().unwrap().count();

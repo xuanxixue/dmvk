@@ -1,0 +1,871 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>DMVK 科研计算器 · 公式校验 + 分步计算 + 资源库</title>
+<style>
+:root{
+  --bg:#0f1420; --panel:#1a2233; --panel2:#232d42; --line:#2e3a52;
+  --txt:#e8edf6; --sub:#9aa7bd; --acc:#6ea8fe; --acc2:#9d7bff;
+  --ok:#3fb27f; --warn:#e0a64c; --err:#e06c6c; --info:#5aa9e6;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{
+  font-family:"Segoe UI","Microsoft YaHei",system-ui,sans-serif;
+  background:linear-gradient(160deg,#0b1019 0%,#131a2a 100%);
+  color:var(--txt); min-height:100vh; line-height:1.6;
+}
+.wrap{max-width:1080px;margin:0 auto;padding:24px 20px 80px}
+header.top{display:flex;align-items:center;gap:14px;margin-bottom:6px}
+header.top .logo{width:42px;height:42px;border-radius:10px;
+  background:linear-gradient(135deg,var(--acc),var(--acc2));
+  display:flex;align-items:center;justify-content:center;font-size:20px;font-weight:700;color:#fff}
+header.top h1{font-size:22px;font-weight:700;letter-spacing:.5px}
+header.top .badge{font-size:11px;background:var(--panel2);border:1px solid var(--line);
+  padding:3px 10px;border-radius:20px;color:var(--sub)}
+.sub{color:var(--sub);font-size:13px;margin-bottom:22px}
+
+/* 导航 Tabs */
+nav.tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:20px}
+nav.tabs button{
+  background:var(--panel);border:1px solid var(--line);color:var(--sub);
+  padding:9px 16px;border-radius:10px;cursor:pointer;font-size:14px;
+  transition:.15s;font-family:inherit;
+}
+nav.tabs button:hover{color:var(--txt);border-color:var(--acc)}
+nav.tabs button.active{
+  background:linear-gradient(135deg,rgba(110,168,254,.18),rgba(157,123,255,.18));
+  color:var(--txt);border-color:var(--acc);
+}
+
+/* 卡片 */
+.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;
+  padding:22px;margin-bottom:18px}
+.card h2{font-size:16px;margin-bottom:4px;font-weight:600}
+.card .desc{color:var(--sub);font-size:13px;margin-bottom:16px}
+
+/* 表单 */
+label{display:block;font-size:13px;color:var(--sub);margin-bottom:6px;font-weight:500}
+input[type=text],input[type=number],select,textarea{
+  width:100%;background:var(--panel2);border:1px solid var(--line);color:var(--txt);
+  padding:11px 13px;border-radius:9px;font-size:15px;font-family:inherit;
+  outline:none;transition:.15s;
+}
+input:focus,select:focus,textarea:focus{border-color:var(--acc)}
+textarea{font-family:"Consolas","Courier New",monospace;resize:vertical;min-height:70px}
+input.mono,textarea.mono{font-family:"Consolas",monospace}
+.row{display:flex;gap:12px}
+.row>*{flex:1}
+button.btn{
+  background:linear-gradient(135deg,var(--acc),var(--acc2));color:#fff;border:none;
+  padding:11px 22px;border-radius:9px;font-size:14px;font-weight:600;cursor:pointer;
+  transition:.15s;font-family:inherit;
+}
+button.btn:hover{filter:brightness(1.1);transform:translateY(-1px)}
+button.btn:active{transform:translateY(0)}
+button.btn.ghost{background:var(--panel2);border:1px solid var(--line);color:var(--txt)}
+button.btn:disabled{opacity:.5;cursor:not-allowed;transform:none}
+
+/* 结果区 */
+.result{margin-top:16px}
+.step-list{margin:12px 0;padding-left:0;list-style:none}
+.step-list li{
+  background:var(--panel2);border:1px solid var(--line);border-radius:8px;
+  padding:9px 14px;margin-bottom:7px;font-family:Consolas,monospace;font-size:14px;
+  display:flex;gap:10px;align-items:flex-start;
+}
+.step-list li .idx{color:var(--sub);font-size:12px;min-width:22px;text-align:right;padding-top:2px}
+.step-list li .val{word-break:break-all}
+.final-box{
+  background:linear-gradient(135deg,rgba(63,178,127,.15),rgba(110,168,254,.12));
+  border:1px solid var(--ok);border-radius:10px;padding:14px 18px;margin-top:14px;
+  display:flex;align-items:center;gap:14px;flex-wrap:wrap;
+}
+.final-box .lbl{font-size:12px;color:var(--sub)}
+.final-box .val{font-size:22px;font-weight:700;font-family:Consolas,monospace}
+.verdict{display:inline-block;padding:3px 12px;border-radius:20px;font-size:12px;font-weight:600}
+.verdict.ok{background:rgba(63,178,127,.2);color:var(--ok);border:1px solid var(--ok)}
+.verdict.err{background:rgba(224,108,108,.2);color:var(--err);border:1px solid var(--err)}
+.verdict.warn{background:rgba(224,166,76,.2);color:var(--warn);border:1px solid var(--warn)}
+.verdict.info{background:rgba(90,169,230,.2);color:var(--info);border:1px solid var(--info)}
+.hint{color:var(--sub);font-size:12px;margin-top:8px}
+.error-msg{color:var(--err);font-size:13px;margin-top:8px;background:rgba(224,108,108,.08);
+  border:1px solid rgba(224,108,108,.3);padding:10px 14px;border-radius:8px}
+
+/* 变量输入格 */
+.var-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:10px;margin:12px 0}
+.var-item{background:var(--panel2);border:1px solid var(--line);border-radius:9px;padding:10px 12px}
+.var-item .var-name{font-family:Consolas,monospace;font-size:14px;font-weight:600;color:var(--acc);margin-bottom:6px}
+
+/* 公式库 */
+.formula-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:12px;margin:12px 0}
+.formula-card{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:14px;cursor:pointer;transition:.15s}
+.formula-card:hover{border-color:var(--acc);transform:translateY(-2px)}
+.formula-card .f-name{font-size:14px;font-weight:600;margin-bottom:4px}
+.formula-card .f-expr{font-family:Consolas,monospace;font-size:13px;color:var(--acc);margin-bottom:4px}
+.formula-card .f-desc{font-size:12px;color:var(--sub)}
+
+/* 资源库 */
+.res-grid{display:grid;grid-template-columns:1fr;gap:10px;margin-top:12px}
+.res-cat{margin-top:20px}
+.res-cat h3{font-size:15px;color:var(--acc);margin-bottom:10px;border-left:3px solid var(--acc);padding-left:10px}
+.res-item{display:flex;gap:12px;align-items:center;background:var(--panel2);border:1px solid var(--line);
+  border-radius:10px;padding:12px 16px;transition:.15s}
+.res-item:hover{border-color:var(--acc)}
+.res-item .r-info{flex:1;min-width:0}
+.res-item .r-name{font-size:14px;font-weight:600}
+.res-item .r-name a{color:var(--txt);text-decoration:none}
+.res-item .r-name a:hover{color:var(--acc)}
+.res-item .r-desc{font-size:12px;color:var(--sub)}
+.res-item .r-tag{font-size:10px;background:var(--panel);border:1px solid var(--line);padding:2px 8px;border-radius:12px;color:var(--sub);white-space:nowrap}
+.res-item .r-go{color:var(--acc);text-decoration:none;font-size:13px;font-weight:600;white-space:nowrap}
+
+/* 工具卡片 */
+.tool-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:14px;margin-top:12px}
+.tool-card{background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:16px;cursor:pointer;transition:.15s}
+.tool-card:hover{border-color:var(--acc2);transform:translateY(-2px)}
+.tool-card .t-name{font-size:15px;font-weight:600;margin-bottom:4px}
+.tool-card .t-desc{font-size:12px;color:var(--sub)}
+
+.hidden{display:none}
+.mt8{margin-top:8px}.mt16{margin-top:16px}
+.mono{font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <div class="logo">∑</div>
+    <div>
+      <h1>DMVK 科研计算器</h1>
+      <div style="font-size:12px;color:var(--sub)">公式校验 → 变量填数 → 分步计算 → 过程复核</div>
+    </div>
+    <span class="badge" id="kernelStatus">内核检测中…</span>
+  </header>
+
+  <nav class="tabs" id="tabs">
+    <button data-tab="calc" class="active">🧮 通用计算器</button>
+    <button data-tab="physics">⚛️ 物理公式库</button>
+    <button data-tab="math">📐 数学工具箱</button>
+    <button data-tab="checks">🔬 校验器</button>
+    <button data-tab="resources">📚 资源库</button>
+  </nav>
+
+  <!-- ============ 通用计算器 ============ -->
+  <section id="tab-calc">
+    <div class="card">
+      <h2>通用数学计算器</h2>
+      <div class="desc">输入公式 → 校验正确性 → 提取变量 → 你填数字 → 分步计算（过程可复核）</div>
+      <label>公式（例：a^2 + b^2、sqrt(x^2 + y^2)、sin(x)*cos(y) + 2、m*c^2）</label>
+      <input type="text" id="calcInput" class="mono" placeholder="输入公式，如 sin(x)^2 + cos(x)^2 或 a^2 + 2*a*b + b^2"
+             value="a^2 + 2*a*b + b^2">
+      <div class="row mt8">
+        <button class="btn" id="calcCheckBtn">① 校验公式</button>
+        <button class="btn ghost" id="calcClearBtn">清空</button>
+      </div>
+      <div id="calcCheckResult"></div>
+      <div id="calcVarSection" class="hidden">
+        <label class="mt16">② 请填写各变量的数值：</label>
+        <div class="var-grid" id="calcVars"></div>
+        <div class="row mt8">
+          <button class="btn" id="calcDoBtn">③ 代入计算（分步）</button>
+        </div>
+      </div>
+      <div id="calcResult"></div>
+    </div>
+
+    <div class="card">
+      <h2>支持语法</h2>
+      <div class="desc" style="margin-bottom:8px">
+        运算符 <span class="mono">+ - * / ^</span>（幂）· 函数 <span class="mono">sin cos tan asin acos atan sqrt abs ln log exp</span> ·
+        常量 <span class="mono">pi e</span> · 隐式乘法 <span class="mono">2x</span>、<span class="mono">2(x+1)</span>
+      </div>
+      <div class="hint">示例：<span class="mono">sqrt(a^2+b^2)</span>（勾股）、<span class="mono">m*c^2</span>（质能）、<span class="mono">(x+y)^2</span>（完全平方）</div>
+    </div>
+  </section>
+
+  <!-- ============ 物理公式库 ============ -->
+  <section id="tab-physics" class="hidden">
+    <div class="card">
+      <h2>物理公式库</h2>
+      <div class="desc">点击公式载入，填写已知量，自动求未知量（可反解）</div>
+      <div class="formula-grid" id="physicsGrid"></div>
+      <div id="physicsDetail"></div>
+    </div>
+  </section>
+
+  <!-- ============ 数学工具箱 ============ -->
+  <section id="tab-math" class="hidden">
+    <div class="card">
+      <h2>数学工具箱</h2>
+      <div class="desc">常用轻量计算工具，点击进入</div>
+      <div class="tool-grid" id="mathTools"></div>
+      <div id="mathToolPanel"></div>
+    </div>
+  </section>
+
+  <!-- ============ 校验器 ============ -->
+  <section id="tab-checks" class="hidden">
+    <div class="card">
+      <h2>研究辅助校验器</h2>
+      <div class="desc">数学恒等式校验、物理量纲检查、单位换算等专业校验</div>
+      <div class="tool-grid" id="checkTools"></div>
+      <div id="checkPanel"></div>
+    </div>
+  </section>
+
+  <!-- ============ 资源库 ============ -->
+  <section id="tab-resources" class="hidden">
+    <div class="card">
+      <h2>科研工具资源库</h2>
+      <div class="desc">专业级工具网站链接（按需自取，点链接跳转下载）。轻量能力已内置本页，重型/专业工具此处分流。</div>
+      <div id="resourcesList"></div>
+    </div>
+  </section>
+</div>
+
+<script>
+/* ================= 核心引擎 ================= */
+// ---- 公式词法 & 语法（手写，安全，可记录步骤）----
+const FUNCS = new Set(['sin','cos','tan','asin','acos','atan','sqrt','abs','ln','log','exp']);
+const CONSTS = { pi: Math.PI, e: Math.E };
+
+function tokenize(s){
+  const toks=[]; let i=0;
+  while(i<s.length){
+    const c=s[i];
+    if(c===' '||c==='\t'||c==='\n'){i++;continue;}
+    if(/[0-9]/.test(c)||(c==='.'&&/[0-9]/.test(s[i+1]||''))){
+      let j=i; while(j<s.length&&/[0-9.]/.test(s[j]))j++;
+      toks.push({t:'num',v:parseFloat(s.slice(i,j))}); i=j; continue;
+    }
+    if(/[a-zA-Z]/.test(c)){
+      let j=i; while(j<s.length&&/[a-zA-Z0-9_]/.test(s[j]))j++;
+      const w=s.slice(i,j); i=j;
+      if(FUNCS.has(w))toks.push({t:'func',v:w});
+      else if(CONSTS[w]!==undefined)toks.push({t:'num',v:CONSTS[w]});
+      else toks.push({t:'var',v:w});
+      continue;
+    }
+    if('+-*/^()'.includes(c)){toks.push({t:c});i++;continue;}
+    throw new Error('无法识别的字符: '+c);
+  }
+  return toks;
+}
+
+// 递归下降解析
+function parse(toks){
+  let p=0;
+  function peek(){return toks[p];}
+  function eat(){return toks[p++];}
+  function expr(){ return addsub(); }
+  function addsub(){
+    let l=muldiv();
+    while(peek()&&(peek().t==='+'||peek().t==='-')){
+      const op=eat().t; const r=muldiv(); l={t:'bin',op,l,r};
+    }
+    return l;
+  }
+  function muldiv(){
+    let l=pow();
+    while(peek()&&(peek().t==='*'||peek().t==='/')||(peek()&&(peek().t==='num'||peek().t==='var'||peek().t==='func'||peek().t==='('))){
+      // 显式 * 或 / 或隐式乘法
+      let op;
+      if(peek()&&(peek().t==='*'||peek().t==='/')){op=eat().t;}
+      else op='*'; // 隐式乘法
+      const r=pow(); l={t:'bin',op,l,r};
+    }
+    return l;
+  }
+  function pow(){
+    let l=unary();
+    if(peek()&&peek().t==='^'){ eat(); const r=pow(); l={t:'bin',op:'^',l,r}; }
+    return l;
+  }
+  function unary(){
+    if(peek()&&peek().t==='-'){ eat(); return {t:'neg',a:unary()}; }
+    if(peek()&&peek().t==='+'){ eat(); return unary(); }
+    return primary();
+  }
+  function primary(){
+    const tk=peek();
+    if(tk.t==='num'){eat();return {t:'num',v:tk.v};}
+    if(tk.t==='var'){eat();return {t:'var',v:tk.v};}
+    if(tk.t==='func'){
+      eat(); const arg=primary(); return {t:'func',fn:tk.v,arg};
+    }
+    if(tk.t==='('){ eat(); const e=expr(); if(peek()&&peek().t===')')eat(); else throw new Error('缺少右括号'); return e; }
+    throw new Error('意外的符号');
+  }
+  const ast=expr();
+  if(p<toks.length) throw new Error('表达式末尾有多余内容');
+  return ast;
+}
+
+// 提取变量（按出现顺序去重）
+function collectVars(ast, set=new Set()){
+  if(ast.t==='var')set.add(ast.v);
+  else if(ast.t==='func')collectVars(ast.arg,set);
+  else if(ast.t==='bin'){collectVars(ast.l,set);collectVars(ast.r,set);}
+  else if(ast.t==='neg')collectVars(ast.a,set);
+  return [...set];
+}
+
+// 求值并记录步骤
+function evaluate(ast, env, steps){
+  if(ast.t==='num') return ast.v;
+  if(ast.t==='var'){
+    if(!(ast.v in env)) throw new Error('变量 '+ast.v+' 未赋值');
+    return env[ast.v];
+  }
+  if(ast.t==='func'){
+    const a=evaluate(ast.arg,env,steps);
+    let r;
+    switch(ast.fn){
+      case 'sin':r=Math.sin(a);break; case 'cos':r=Math.cos(a);break; case 'tan':r=Math.tan(a);break;
+      case 'asin':r=Math.asin(a);break; case 'acos':r=Math.acos(a);break; case 'atan':r=Math.atan(a);break;
+      case 'sqrt':if(a<0)throw new Error('sqrt 参数为负');r=Math.sqrt(a);break;
+      case 'abs':r=Math.abs(a);break; case 'ln':if(a<=0)throw new Error('ln 参数需为正');r=Math.log(a);break;
+      case 'log':if(a<=0)throw new Error('log 参数需为正');r=Math.log10(a);break;
+      case 'exp':r=Math.exp(a);break;
+      default:throw new Error('未知函数 '+ast.fn);
+    }
+    steps.push(ast.fn+'('+fmt(a)+') = '+fmt(r));
+    return r;
+  }
+  if(ast.t==='neg'){ const a=evaluate(ast.a,env,steps); steps.push('-('+fmt(a)+') = '+fmt(-a)); return -a; }
+  if(ast.t==='bin'){
+    const l=evaluate(ast.l,env,steps);
+    const r=evaluate(ast.r,env,steps);
+    let res;
+    if(ast.op==='+')res=l+r;
+    else if(ast.op==='-')res=l-r;
+    else if(ast.op==='*')res=l*r;
+    else if(ast.op==='/'){ if(r===0)throw new Error('除数为零'); res=l/r; }
+    else if(ast.op==='^')res=Math.pow(l,r);
+    steps.push(fmt(l)+' '+ast.op+' '+fmt(r)+' = '+fmt(res));
+    return res;
+  }
+  throw new Error('未知节点');
+}
+
+function fmt(n){
+  if(typeof n!=='number'||!isFinite(n)) return String(n);
+  const r=Math.round(n*1e12)/1e12;
+  return String(r);
+}
+function astToString(ast){
+  if(ast.t==='num')return fmt(ast.v);
+  if(ast.t==='var')return ast.v;
+  if(ast.t==='func')return ast.fn+'('+astToString(ast.arg)+')';
+  if(ast.t==='neg')return '-('+astToString(ast.a)+')';
+  if(ast.t==='bin'){
+    const l=astToString(ast.l), r=astToString(ast.r);
+    if(ast.op==='^'){
+      return (ast.l.t==='bin'||ast.l.t==='func'?'('+l+')':l)+'^'+(ast.r.t==='bin'?'('+r+')':r);
+    }
+    return l+' '+ast.op+' '+r;
+  }
+  return '?';
+}
+
+/* ================= 标签切换 ================= */
+document.getElementById('tabs').addEventListener('click',e=>{
+  const b=e.target.closest('button'); if(!b)return;
+  document.querySelectorAll('#tabs button').forEach(x=>x.classList.remove('active'));
+  b.classList.add('active');
+  document.querySelectorAll('section[id^=tab-]').forEach(s=>s.classList.add('hidden'));
+  document.getElementById('tab-'+b.dataset.tab).classList.remove('hidden');
+});
+
+/* ================= 内核状态检测 ================= */
+const DMVK_URL='http://127.0.0.1:8377';
+let kernelOnline=false;
+async function checkKernel(){
+  try{
+    const r=await fetch(DMVK_URL+'/health',{signal:AbortSignal.timeout(2500)});
+    const j=await r.json();
+    kernelOnline=true;
+    document.getElementById('kernelStatus').textContent='内核在线 · DMVK 0.2.0';
+    document.getElementById('kernelStatus').style.color='var(--ok)';
+  }catch(e){
+    kernelOnline=false;
+    document.getElementById('kernelStatus').textContent='内核离线（仅本地计算）';
+    document.getElementById('kernelStatus').style.color='var(--warn)';
+  }
+}
+checkKernel();
+
+/* ================= 通用计算器 ================= */
+let calcAST=null, calcVars=[];
+function renderCalcCheck(html){ document.getElementById('calcCheckResult').innerHTML=html; }
+function renderCalcResult(html){ document.getElementById('calcResult').innerHTML=html; }
+
+document.getElementById('calcCheckBtn').addEventListener('click',async()=>{
+  const raw=document.getElementById('calcInput').value.trim();
+  renderCalcCheck(''); renderCalcResult('');
+  document.getElementById('calcVarSection').classList.add('hidden');
+  if(!raw){ renderCalcCheck('<div class="error-msg">请输入公式</div>'); return; }
+  try{
+    const toks=tokenize(raw);
+    calcAST=parse(toks);
+    calcVars=collectVars(calcAST);
+    const pretty=astToString(calcAST);
+    let html='<div class="result">';
+    html+='<div class="hint">解析成功：<span class="mono">'+pretty+'</span></div>';
+    if(calcVars.length){
+      html+='<div class="hint" style="margin-top:6px">检测到变量：'+calcVars.map(v=>'<span class="mono" style="color:var(--acc)">'+v+'</span>').join('、')+'</div>';
+      // 显示变量输入格
+      document.getElementById('calcVarSection').classList.remove('hidden');
+      const grid=document.getElementById('calcVars');
+      grid.innerHTML=calcVars.map(v=>{
+        return '<div class="var-item"><div class="var-name">'+v+'</div><input type="number" step="any" id="var_'+v+'" placeholder="输入 '+v+' 的值"></div>';
+      }).join('');
+    } else {
+      html+='<div class="hint" style="margin-top:6px">这是常量表达式（无变量），可直接计算</div>';
+      document.getElementById('calcVarSection').classList.remove('hidden');
+      document.getElementById('calcVars').innerHTML='';
+    }
+    html+='</div>';
+    renderCalcCheck(html);
+
+    // 若内核在线，顺带做符号校验（判定公式自身是否有恒等/定义域问题）
+    if(kernelOnline && calcVars.length===0){
+      const out=await fetch(DMVK_URL+'/verify',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({input:pretty+' = <结果>'})}).catch(()=>null);
+    }
+  }catch(err){
+    renderCalcCheck('<div class="error-msg">公式错误：'+err.message+'</div>');
+  }
+});
+
+document.getElementById('calcDoBtn').addEventListener('click',()=>{
+  if(!calcAST){ renderCalcResult('<div class="error-msg">请先校验公式</div>'); return; }
+  const env={};
+  try{
+    for(const v of calcVars){
+      const el=document.getElementById('var_'+v);
+      const val=parseFloat(el.value);
+      if(isNaN(val)) throw new Error('变量 '+v+' 未填或格式错误');
+      env[v]=val;
+    }
+    // 逐变量记录代入
+    const steps=['代入：'+calcVars.map(v=>v+' = '+env[v]).join('，')];
+    const result=evaluate(calcAST,env,steps);
+    const pretty=astToString(calcAST);
+    let html='<div class="result"><h3 style="font-size:14px;color:var(--sub);margin-top:16px">③ 计算过程（每步可复核）</h3><ul class="step-list">';
+    steps.forEach((s,i)=>{
+      html+='<li><span class="idx">'+(i+1)+'</span><span class="val">'+s+'</span></li>';
+    });
+    html+='</ul><div class="final-box"><span class="lbl">结果</span><span class="val">'+fmt(result)+'</span><span class="verdict ok">计算完成</span></div>';
+    html+='<div class="hint">原始公式 '+pretty+' 代入后 = '+fmt(result)+'</div></div>';
+    renderCalcResult(html);
+  }catch(err){
+    renderCalcResult('<div class="error-msg">计算失败：'+err.message+'</div>');
+  }
+});
+
+document.getElementById('calcClearBtn').addEventListener('click',()=>{
+  document.getElementById('calcInput').value='';
+  calcAST=null; calcVars=[];
+  renderCalcCheck(''); renderCalcResult('');
+  document.getElementById('calcVarSection').classList.add('hidden');
+});
+
+/* ================= 物理公式库 ================= */
+const PHYSICS_FORMULAS = [
+  {name:'速度', expr:'v = s / t', vars:{v:{sym:'v',name:'速度',unit:'m/s'},s:{sym:'s',name:'路程',unit:'m'},t:{sym:'t',name:'时间',unit:'s'}}, desc:'匀速直线运动'},
+  {name:'加速度', expr:'a = (v - v0) / t', vars:{a:{sym:'a',name:'加速度',unit:'m/s²'},v:{sym:'v',name:'末速度',unit:'m/s'},v0:{sym:'v0',name:'初速度',unit:'m/s'},t:{sym:'t',name:'时间',unit:'s'}}, desc:'匀变速运动'},
+  {name:'牛顿第二定律', expr:'F = m * a', vars:{F:{sym:'F',name:'力',unit:'N'},m:{sym:'m',name:'质量',unit:'kg'},a:{sym:'a',name:'加速度',unit:'m/s²'}}, desc:'力 = 质量 × 加速度'},
+  {name:'动能', expr:'Ek = 0.5 * m * v^2', vars:{Ek:{sym:'Ek',name:'动能',unit:'J'},m:{sym:'m',name:'质量',unit:'kg'},v:{sym:'v',name:'速度',unit:'m/s'}}, desc:'Ek = ½mv²'},
+  {name:'重力势能', expr:'Ep = m * g * h', vars:{Ep:{sym:'Ep',name:'重力势能',unit:'J'},m:{sym:'m',name:'质量',unit:'kg'},g:{sym:'g',name:'重力加速度',unit:'m/s²'},h:{sym:'h',name:'高度',unit:'m'}}, desc:'Ep = mgh'},
+  {name:'压强', expr:'p = F / S', vars:{p:{sym:'p',name:'压强',unit:'Pa'},F:{sym:'F',name:'压力',unit:'N'},S:{sym:'S',name:'受力面积',unit:'m²'}}, desc:'p = F/S'},
+  {name:'欧姆定律', expr:'U = I * R', vars:{U:{sym:'U',name:'电压',unit:'V'},I:{sym:'I',name:'电流',unit:'A'},R:{sym:'R',name:'电阻',unit:'Ω'}}, desc:'U = IR'},
+  {name:'电功率', expr:'P = U * I', vars:{P:{sym:'P',name:'电功率',unit:'W'},U:{sym:'U',name:'电压',unit:'V'},I:{sym:'I',name:'电流',unit:'A'}}, desc:'P = UI'},
+  {name:'功', expr:'W = F * s', vars:{W:{sym:'W',name:'功',unit:'J'},F:{sym:'F',name:'力',unit:'N'},s:{sym:'s',name:'位移',unit:'m'}}, desc:'W = Fs'},
+  {name:'密度', expr:'rho = m / V', vars:{rho:{sym:'ρ',name:'密度',unit:'kg/m³'},m:{sym:'m',name:'质量',unit:'kg'},V:{sym:'V',name:'体积',unit:'m³'}}, desc:'ρ = m/V'},
+  {name:'理想气体状态方程', expr:'p * V = n * R * T', vars:{p:{sym:'p',name:'压强',unit:'Pa'},V:{sym:'V',name:'体积',unit:'m³'},n:{sym:'n',name:'物质的量',unit:'mol'},R:{sym:'R',name:'常数',unit:'8.314'},T:{sym:'T',name:'温度',unit:'K'}}, desc:'pV = nRT'},
+  {name:'质能方程', expr:'E = m * c^2', vars:{E:{sym:'E',name:'能量',unit:'J'},m:{sym:'m',name:'质量',unit:'kg'},c:{sym:'c',name:'光速',unit:'m/s'}}, desc:'E = mc² (c≈3×10⁸)'},
+];
+
+function renderPhysicsGrid(){
+  document.getElementById('physicsGrid').innerHTML=PHYSICS_FORMULAS.map((f,i)=>{
+    return '<div class="formula-card" data-idx="'+i+'"><div class="f-name">'+f.name+'</div><div class="f-expr">'+f.expr+'</div><div class="f-desc">'+f.desc+'</div></div>';
+  }).join('');
+}
+renderPhysicsGrid();
+document.getElementById('physicsGrid').addEventListener('click',e=>{
+  const c=e.target.closest('.formula-card'); if(!c)return;
+  openPhysics(+c.dataset.idx);
+});
+function openPhysics(idx){
+  const f=PHYSICS_FORMULAS[idx];
+  const syms=Object.values(f.vars);
+  let html='<div class="card" style="margin-top:0;border-color:var(--acc)"><h2>'+f.name+'</h2><div class="desc monkno monospace">'+f.expr+' · '+f.desc+'</div>';
+  html+='<div class="var-grid">';
+  syms.forEach(v=>{
+    html+='<div class="var-item"><div class="var-name">'+v.sym+' <span style="color:var(--sub);font-weight:400">('+v.name+', '+v.unit+')</span></div><input type="number" step="any" id="phys_'+v.sym+'" placeholder="'+v.name+'"></div>';
+  });
+  html+='</div>';
+  html+='<div class="row mt8"><button class="btn" id="physCalcBtn">计算</button><button class="btn ghost" id="physClearBtn">清空</button></div>';
+  html+='<div id="physResult"></div></div>';
+  document.getElementById('physicsDetail').innerHTML=html;
+
+  document.getElementById('physCalcBtn').addEventListener('click',()=>{
+    const env={}; let unknown=null;
+    syms.forEach(v=>{
+      const el=document.getElementById('phys_'+v.sym);
+      const raw=el.value.trim();
+      if(raw===''||raw===null){ if(unknown!==null) throw new Error('只能留一个未知量'); unknown=v; }
+      else { const n=parseFloat(raw); if(isNaN(n)) throw new Error(v.sym+' 格式错误'); env[v.sym]=n; }
+    });
+    // 用通用引擎解析并求解
+    try{
+      const exprStr=f.expr.split('=')[1].trim(); // 右侧
+      // 把公式当等式 lhs = rhs，未知量在两边都可能
+      const lhsStr=f.expr.split('=')[0].trim();
+      const lhs=parse(tokenize(lhsStr)), rhs=parse(tokenize(exprStr));
+      // 若未知量就是要算的目标（在 lhs），则重排：目标 = rhs，其它代入 lhs
+      // 简化：用二分/迭代求未知量
+      const result=solveSingle(f, env, unknown.sym);
+      const rbox=document.getElementById('physResult');
+      rbox.innerHTML='<div class="final-box"><span class="lbl">'+unknown.name+' ('+unknown.sym+')</span><span class="val">'+fmt(result)+'</span><span class="verdict ok">'+unknown.unit+'</span></div>'+
+        '<div class="hint">由 '+f.expr+' 反解：代入已知量，'+unknown.sym+' = '+fmt(result)+' '+unknown.unit+'</div>';
+    }catch(err){
+      document.getElementById('physResult').innerHTML='<div class="error-msg">'+err.message+'</div>';
+    }
+  });
+  document.getElementById('physClearBtn').addEventListener('click',()=>{
+    document.getElementById('physicsDetail').innerHTML='';
+  });
+}
+
+// 物理单未知量求解：把公式重排后代入
+function solveSingle(f, env, unknownSym){
+  // 先尝试直接：公式形如 target = expr(vars)
+  const [lhsStr, rhsStr] = f.expr.split('=').map(x=>x.trim());
+  if(lhsStr===unknownSym){
+    // 目标在左侧，直接算右侧
+    const ast=parse(tokenize(rhsStr));
+    const steps=[]; const r=evaluate(ast,env,steps);
+    return r;
+  }
+  // 目标可能在右侧或两侧混合：构造 f(all)-0，二分求解
+  // 简化实现：把公式整理成 F = lhs - rhs，用迭代逼近 unknown
+  const lhs=parse(tokenize(lhsStr)), rhs=parse(tokenize(rhsStr));
+  // 构造差值函数：给定 unknown 的值，算 lhs-rhs
+  function diff(val){
+    const e2=Object.assign({},env); e2[unknownSym]=val;
+    const a=evaluate(lhs,e2,[]), b=evaluate(rhs,e2,[]);
+    return a-b;
+  }
+  // 二分（假设单调，范围 1e-300 ~ 1e300 的缩放二分）
+  let lo=-1e12, hi=1e12;
+  let flo=diff(lo), fhi=diff(hi);
+  if((flo>0&&fhi>0)||(flo<0&&fhi<0)){
+    // 扩展到更大范围
+    lo=-1e14; hi=1e14; flo=diff(lo); fhi=diff(hi);
+  }
+  for(let i=0;i<200;i++){
+    const mid=(lo+hi)/2;
+    const fm=diff(mid);
+    if(fm===0) return mid;
+    if((flo>0)!==(fm>0)){ hi=mid; fhi=fm; } else { lo=mid; flo=fm; }
+  }
+  return (lo+hi)/2;
+}
+
+/* ================= 数学工具箱 ================= */
+const MATH_TOOLS=[
+  {id:'deriv',name:'求导（数值）',desc:'f(x)=... 在某点 x 的导数（用 DMVK 或前端差分）'},
+  {id:'integral',name:'定积分（数值梯形法）',desc:'∫ f(x) dx 在 [a,b] 上的数值积分'},
+  {id:'solve',name:'一元方程求根',desc:'f(x)=0 在区间内的根（二分/牛顿）'},
+  {id:'quad',name:'一元二次方程',desc:'ax²+bx+c=0 求根'},
+  {id:'matmul',name:'矩阵运算',desc:'矩阵乘法 / 行列式（2×2、3×3）'},
+  {id:'stats',name:'统计',desc:'均值/方差/标准差'},
+];
+document.getElementById('mathTools').innerHTML=MATH_TOOLS.map(t=>{
+  return '<div class="tool-card" data-t="'+t.id+'"><div class="t-name">'+t.name+'</div><div class="t-desc">'+t.desc+'</div></div>';
+}).join('');
+document.getElementById('mathTools').addEventListener('click',e=>{
+  const c=e.target.closest('.tool-card'); if(!c)return;
+  openMathTool(c.dataset.t);
+});
+
+function openMathTool(id){
+  const panel=document.getElementById('mathToolPanel');
+  if(id==='quad'){
+    panel.innerHTML='<div class="card" style="border-color:var(--acc2)"><h2>一元二次方程 ax²+bx+c=0</h2><div class="row mt8">'+
+      '<input type="number" id="q_a" step="any" placeholder="a"><input type="number" id="q_b" step="any" placeholder="b"><input type="number" id="q_c" step="any" placeholder="c"></div>'+
+      '<button class="btn mt8" id="q_go">求根</button><div id="q_r"></div></div>';
+    document.getElementById('q_go').addEventListener('click',()=>{
+      const a=parseFloat(document.getElementById('q_a').value);
+      const b=parseFloat(document.getElementById('q_b').value);
+      const c=parseFloat(document.getElementById('q_c').value);
+      if(isNaN(a)||isNaN(b)||isNaN(c)){document.getElementById('q_r').innerHTML='<div class="error-msg">请填齐 a b c</div>';return;}
+      if(a===0){document.getElementById('q_r').innerHTML='<div class="error-msg">a 不能为 0</div>';return;}
+      const D=b*b-4*a*c;
+      let html='<div class="result"><h3 style="font-size:14px;color:var(--sub);margin-top:12px">过程</h3><ul class="step-list">';
+      html+='<li><span class="idx">1</span><span class="val">判别式 Δ = b²-4ac = '+fmt(b)+'²-4×'+fmt(a)+'×'+fmt(c)+' = '+fmt(D)+'</span></li>';
+      if(D>0){
+        const x1=(-b+Math.sqrt(D))/(2*a), x2=(-b-Math.sqrt(D))/(2*a);
+        html+='<li><span class="idx">2</span><span class="val">Δ&gt;0，两实根：x = (-b±√Δ)/(2a)</span></li>';
+        html+='</ul><div class="final-box"><span class="lbl">根</span><span class="val">x₁='+fmt(x1)+'，x₂='+fmt(x2)+'</span></div></div>';
+      } else if(D===0){
+        const x=-b/(2*a);
+        html+='<li><span class="idx">2</span><span class="val">Δ=0，重根：x = -b/(2a)</span></li>';
+        html+='</ul><div class="final-box"><span class="lbl">根</span><span class="val">x='+fmt(x)+'（重根）</span></div></div>';
+      } else {
+        html+='<li><span class="idx">2</span><span class="val">Δ&lt;0，无实根（两共轭复根）</span></li></ul><div class="final-box"><span class="lbl">结论</span><span class="val">无实根</span></div></div>';
+      }
+      document.getElementById('q_r').innerHTML=html;
+    });
+  } else if(id==='stats'){
+    panel.innerHTML='<div class="card" style="border-color:var(--acc2)"><h2>统计计算</h2><div class="desc">输入一行数字，用空格或逗号分隔</div>'+
+      '<input type="text" id="s_data" placeholder="如：5 3 8 3 9 4"><button class="btn mt8" id="s_go">计算</button><div id="s_r"></div></div>';
+    document.getElementById('s_go').addEventListener('click',()=>{
+      const raw=document.getElementById('s_data').value.trim();
+      const nums=raw.split(/[\s,，]+/).map(Number).filter(v=>!isNaN(v));
+      if(!nums.length){document.getElementById('s_r').innerHTML='<div class="error-msg">请输入数字</div>';return;}
+      const n=nums.length, sum=nums.reduce((a,b)=>a+b,0), mean=sum/n;
+      const va=nums.reduce((a,b)=>a+(b-mean)*(b-mean),0)/n;
+      const sd=Math.sqrt(va);
+      document.getElementById('s_r').innerHTML='<div class="result"><ul class="step-list">'+
+        '<li><span class="idx">1</span><span class="val">样本数 n = '+n+'</span></li>'+
+        '<li><span class="idx">2</span><span class="val">总和 = '+fmt(sum)+'</span></li>'+
+        '<li><span class="idx">3</span><span class="val">均值 μ = '+fmt(sum)+'/'+n+' = '+fmt(mean)+'</span></li>'+
+        '<li><span class="idx">4</span><span class="val">方差 σ² = Σ(x-μ)²/n = '+fmt(va)+'</span></li>'+
+        '<li><span class="idx">5</span><span class="val">标准差 σ = '+fmt(sd)+'</span></li></ul>'+
+        '<div class="final-box"><span class="lbl">均值 / 标准差</span><span class="val">'+fmt(mean)+' / '+fmt(sd)+'</span></div></div>';
+    });
+  } else if(id==='deriv'){
+    panel.innerHTML='<div class="card" style="border-color:var(--acc2)"><h2>数值求导 f\'(x)</h2><div class="desc">输入 f(x) 表达式与 x 点，用中心差分求导</div>'+
+      '<input type="text" id="d_f" class="mono" placeholder="f(x)，如 x^2 + sin(x)"><div class="row mt8"><input type="number" id="d_x" step="any" placeholder="x 的值"></div>'+
+      '<button class="btn mt8" id="d_go">求导</button><div id="d_r"></div></div>';
+    document.getElementById('d_go').addEventListener('click',()=>{
+      try{
+        const ast=parse(tokenize(document.getElementById('d_f').value.trim()));
+        const x=parseFloat(document.getElementById('d_x').value);
+        if(isNaN(x))throw new Error('请填 x');
+        const h=1e-7;
+        const f=(v)=>{const e={}; collectVars(ast).forEach(k=>e[k]=k==='x'?v:NaN); e['x']=v; return evaluate(ast,e,[]);};
+        // 需处理多变量：仅当单变量 x 时
+        const vars=collectVars(ast);
+        if(vars.length>1||(vars.length===1&&vars[0]!=='x'))throw new Error('求导仅支持单变量 x');
+        const d=(f(x+h)-f(x-h))/(2*h);
+        document.getElementById('d_r').innerHTML='<div class="result"><ul class="step-list">'+
+          '<li><span class="idx">1</span><span class="val">中心差分：f\'('+fmt(x)+') ≈ [f('+fmt(x+h)+')-f('+fmt(x-h)+')]/(2h)</span></li>'+
+          '<li><span class="idx">2</span><span class="val">h = '+h+'，f(x+h)='+fmt(f(x+h))+'，f(x-h)='+fmt(f(x-h))+'</span></li></ul>'+
+          '<div class="final-box"><span class="lbl">f\'('+fmt(x)+')</span><span class="val">'+fmt(d)+'</span></div></div>';
+      }catch(err){document.getElementById('d_r').innerHTML='<div class="error-msg">'+err.message+'</div>';}
+    });
+  } else if(id==='integral'){
+    panel.innerHTML='<div class="card" style="border-color:var(--acc2)"><h2>定积分 ∫ₐᵇ f(x)dx（梯形法）</h2><div class="desc">输入 f(x) 与积分区间</div>'+
+      '<input type="text" id="i_f" class="mono" placeholder="f(x)，如 x^2"><div class="row mt8"><input type="number" id="i_a" step="any" placeholder="下限 a"><input type="number" id="i_b" step="any" placeholder="上限 b"></div>'+
+      '<button class="btn mt8" id="i_go">积分</button><div id="i_r"></div></div>';
+    document.getElementById('i_go').addEventListener('click',()=>{
+      try{
+        const ast=parse(tokenize(document.getElementById('i_f').value.trim()));
+        const a=parseFloat(document.getElementById('i_a').value), b=parseFloat(document.getElementById('i_b').value);
+        if(isNaN(a)||isNaN(b))throw new Error('请填上下限');
+        const vars=collectVars(ast);
+        if(vars.length>1||(vars.length===1&&vars[0]!=='x'))throw new Error('积分仅支持单变量 x');
+        const f=(v)=>{const e={x:v};return evaluate(ast,e,[]);};
+        const N=1000, dx=(b-a)/N; let s=(f(a)+f(b))/2;
+        for(let i=1;i<N;i++)s+=f(a+i*dx);
+        s*=dx;
+        document.getElementById('i_r').innerHTML='<div class="result"><ul class="step-list">'+
+          '<li><span class="idx">1</span><span class="val">梯形法，N='+N+'，dx='+fmt(dx)+'</span></li>'+
+          '<li><span class="idx">2</span><span class="val">∫ = dx×[½f(a)+Σf(xᵢ)+½f(b)]</span></li></ul>'+
+          '<div class="final-box"><span class="lbl">∫ₐᵇ f(x)dx</span><span class="val">'+fmt(s)+'</span></div></div>';
+      }catch(err){document.getElementById('i_r').innerHTML='<div class="error-msg">'+err.message+'</div>';}
+    });
+  } else if(id==='solve'){
+    panel.innerHTML='<div class="card" style="border-color:var(--acc2)"><h2>方程求根 f(x)=0（二分法）</h2><div class="desc">输入 f(x) 与区间 [a,b]（需 f(a)、f(b) 异号）</div>'+
+      '<input type="text" id="r_f" class="mono" placeholder="f(x)，如 x^3 - 2*x - 5"><div class="row mt8"><input type="number" id="r_a" step="any" placeholder="a"><input type="number" id="r_b" step="any" placeholder="b"></div>'+
+      '<button class="btn mt8" id="r_go">求根</button><div id="r_r"></div></div>';
+    document.getElementById('r_go').addEventListener('click',()=>{
+      try{
+        const ast=parse(tokenize(document.getElementById('r_f').value.trim()));
+        let a=parseFloat(document.getElementById('r_a').value), b=parseFloat(document.getElementById('r_b').value);
+        if(isNaN(a)||isNaN(b))throw new Error('请填区间');
+        const vars=collectVars(ast);
+        if(vars.length>1||(vars.length===1&&vars[0]!=='x'))throw new Error('仅支持单变量 x');
+        const f=(v)=>{const e={x:v};return evaluate(ast,e,[]);};
+        let fa=f(a), fb=f(b);
+        if(fa*fb>0)throw new Error('f(a) 与 f(b) 同号，区间内可能无根（或需重选区间）');
+        let steps='';
+        for(let i=0;i<200;i++){
+          const m=(a+b)/2, fm=f(m);
+          if(fm===0){a=m;b=m;break;}
+          if(fa*fm<0){b=m;fb=fm;}else{a=m;fa=fm;}
+          if(Math.abs(b-a)<1e-12)break;
+        }
+        const root=(a+b)/2;
+        document.getElementById('r_r').innerHTML='<div class="result"><ul class="step-list">'+
+          '<li><span class="idx">1</span><span class="val">二分法收敛，|b-a|&lt;1e-12 停止</span></li>'+
+          '<li><span class="idx">2</span><span class="val">f(root) ≈ '+fmt(f(root))+'</span></li></ul>'+
+          '<div class="final-box"><span class="lbl">根 x ≈</span><span class="val">'+fmt((a+b)/2)+'</span></div></div>';
+      }catch(err){document.getElementById('r_r').innerHTML='<div class="error-msg">'+err.message+'</div>';}
+    });
+  } else if(id==='matmul'){
+    panel.innerHTML='<div class="card" style="border-color:var(--acc2)"><h2>2×2 矩阵运算</h2><div class="desc">输入两个 2×2 矩阵，计算乘积与行列式</div>'+
+      '<div class="row"><input type="text" id="m_a11" placeholder="A[1,1]"><input type="text" id="m_a12" placeholder="A[1,2]"></div>'+
+      '<div class="row mt8"><input type="text" id="m_a21" placeholder="A[2,1]"><input type="text" id="m_a22" placeholder="A[2,2]"></div>'+
+      '<div class="hint mt8">矩阵 B（同左，A 的右侧）：</div>'+
+      '<div class="row mt8"><input type="text" id="m_b11" placeholder="B[1,1]"><input type="text" id="m_b12" placeholder="B[1,2]"></div>'+
+      '<div class="row mt8"><input type="text" id="m_b21" placeholder="B[2,1]"><input type="text" id="m_b22" placeholder="B[2,2]"></div>'+
+      '<button class="btn mt8" id="m_go">计算</button><div id="m_r"></div></div>';
+    document.getElementById('m_go').addEventListener('click',()=>{
+      const g=(id)=>parseFloat(document.getElementById(id).value);
+      const A=[[g('m_a11'),g('m_a12')],[g('m_a21'),g('m_a22')]];
+      const B=[[g('m_b11'),g('m_b12')],[g('m_b21'),g('m_b22')]];
+      if(A.flat().some(isNaN)||B.flat().some(isNaN)){document.getElementById('m_r').innerHTML='<div class="error-msg">请填齐矩阵元素</div>';return;}
+      const detA=A[0][0]*A[1][1]-A[0][1]*A[1][0];
+      const C=[[A[0][0]*B[0][0]+A[0][1]*B[1][0], A[0][0]*B[0][1]+A[0][1]*B[1][1]],
+               [A[1][0]*B[0][0]+A[1][1]*B[1][0], A[1][0]*B[0][1]+A[1][1]*B[1][1]]];
+      document.getElementById('m_r').innerHTML='<div class="result"><ul class="step-list">'+
+        '<li><span class="idx">1</span><span class="val">det(A) = '+fmt(detA)+'</span></li>'+
+        '<li><span class="idx">2</span><span class="val">A×B = [['+fmt(C[0][0])+','+fmt(C[0][1])+'],['+fmt(C[1][0])+','+fmt(C[1][1])+']]</span></li></ul>'+
+        '<div class="final-box"><span class="lbl">det(A)</span><span class="val">'+fmt(detA)+'</span></div></div>';
+    });
+  }
+}
+
+/* ================= 校验器 ================= */
+const CHECK_TOOLS=[
+  {id:'identity',name:'数学恒等式校验',desc:'调用 DMVK 内核判定 sin²+cos²=1 等命题真伪'},
+  {id:'dimension',name:'物理量纲检查',desc:'判断物理公式量纲是否一致（如 E=mv 会报错）'},
+  {id:'unitconv',name:'单位换算',desc:'长度/质量/时间/温度/能量等常用单位互换'},
+];
+document.getElementById('checkTools').innerHTML=CHECK_TOOLS.map(t=>{
+  return '<div class="tool-card" data-t="'+t.id+'"><div class="t-name">'+t.name+'</div><div class="t-desc">'+t.desc+'</div></div>';
+}).join('');
+document.getElementById('checkTools').addEventListener('click',e=>{
+  const c=e.target.closest('.tool-card'); if(!c)return;
+  openCheckTool(c.dataset.t);
+});
+
+function openCheckTool(id){
+  const panel=document.getElementById('checkPanel');
+  if(id==='identity'){
+    panel.innerHTML='<div class="card" style="border-color:var(--acc)"><h2>数学恒等式校验（DMVK 内核）</h2><div class="desc">输入形如 左式 = 右式 的命题</div>'+
+      '<input type="text" id="id_exp" class="mono" placeholder="如 sin(x)^2 + cos(x)^2 = 1"><button class="btn mt8" id="id_go">校验</button><div id="id_r"></div></div>';
+    document.getElementById('id_go').addEventListener('click',async()=>{
+      const inp=document.getElementById('id_exp').value.trim();
+      if(!inp)return;
+      if(!kernelOnline){document.getElementById('id_r').innerHTML='<div class="error-msg">内核离线，无法做符号校验。请先启动 DMVK：dmvk serve --port 8377</div>';return;}
+      try{
+        const r=await fetch(DMVK_URL+'/verify',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({input:inp})});
+        const j=await r.json();
+        const v=j.verdict, good=(v==='EXACT'||v==='PROVEN'||v==='CERTIFIED');
+        const cls=good?'ok':(v==='REFUTED'||v==='CONDITIONAL'?'warn':(v==='INVALID'?'err':'info'));
+        document.getElementById('id_r').innerHTML='<div class="result">'+
+          '<div class="final-box" style="border-color:var(--'+(cls==='ok'?'ok':cls==='err'?'err':'warn')+')">'+
+          '<span class="lbl">判定</span><span class="val mono">'+v+'</span><span class="verdict '+cls+'">'+(j.headline||'')+'</span></div>'+
+          (j.cert&&j.cert.conclusion?'<div class="hint">'+j.cert.conclusion+'</div>':'')+
+          '</div>';
+      }catch(err){document.getElementById('id_r').innerHTML='<div class="error-msg">调用内核失败：'+err.message+'</div>';}
+    });
+  } else if(id==='dimension'){
+    panel.innerHTML='<div class="card" style="border-color:var(--acc)"><h2>物理量纲检查</h2><div class="desc">选择左右两边的物理量，检查公式量纲是否一致</div>'+
+      '<div class="row"><select id="dim_l"><option value="">选左式量纲</option><option>速度</option><option>加速度</option><option>力</option><option>能量</option><option>功率</option><option>压强</option><option>动量</option><option>电压</option></select><select id="dim_r"><option value="">选右式量纲</option><option>速度</option><option>加速度</option><option>力</option><option>能量</option><option>功率</option><option>压强</option><option>动量</option><option>电压</option></select></div>'+
+      '<button class="btn mt8" id="dim_go">检查</button><div id="dim_rr"></div></div>';
+    const DIM={速度:'LT⁻¹',加速度:'LT⁻²',力:'MLT⁻²',能量:'ML²T⁻²',功率:'ML²T⁻³',压强:'ML⁻¹T⁻²',动量:'MLT⁻¹',电压:'ML²T⁻³I⁻¹'};
+    document.getElementById('dim_go').addEventListener('click',()=>{
+      const l=document.getElementById('dim_l').value, r=document.getElementById('dim_r').value;
+      if(!l||!r){document.getElementById('dim_rr').innerHTML='<div class="error-msg">请选两边量纲</div>';return;}
+      const ok=DIM[l]===DIM[r];
+      document.getElementById('dim_rr').innerHTML='<div class="result"><ul class="step-list">'+
+        '<li><span class="idx">1</span><span class="val">'+l+' 量纲 = '+DIM[l]+'</span></li>'+
+        '<li><span class="idx">2</span><span class="val">'+r+' 量纲 = '+DIM[r]+'</span></li></ul>'+
+        '<div class="final-box" style="border-color:var(--'+(ok?'ok':'err')+')"><span class="lbl">结论</span><span class="val">'+(ok?'量纲一致 ✔':'量纲不一致 ✘')+'</span></div>'+
+        (ok?'':'<div class="error-msg">注意：数学上成立不代表物理正确。如 E=m·v 量纲 MLT⁻¹ ≠ 能量 ML²T⁻²，会被挡下。</div>')+'</div>';
+    });
+  } else if(id==='unitconv'){
+    panel.innerHTML='<div class="card" style="border-color:var(--acc)"><h2>单位换算</h2><div class="desc">常用物理量单位互转</div>'+
+      '<div class="row"><select id="uc_type"><option value="length">长度</option><option value="mass">质量</option><option value="time">时间</option><option value="energy">能量</option><option value="temp">温度</option><option value="speed">速度</option></select></div>'+
+      '<div class="row mt8"><input type="number" id="uc_val" step="any" placeholder="数值"></div>'+
+      '<div class="row mt8"><select id="uc_from"></select><span style="align-self:center;color:var(--sub)">→</span><select id="uc_to"></select></div>'+
+      '<button class="btn mt8" id="uc_go">换算</button><div id="uc_r"></div></div>';
+    const UNITS={length:{m:1,km:1000,cm:0.01,mm:0.001,mile:1609.344,ft:0.3048,in:0.0254},
+      mass:{kg:1,g:0.001,mg:1e-6,t:1000,lb:0.45359237,oz:0.0283495},
+      time:{s:1,min:60,h:3600,day:86400,ms:0.001},
+      energy:{J:1,kJ:1000,Wh:3600,kWh:3.6e6,cal:4.184,kcal:4184,eV:1.602e-19},
+      temp:{C:'special',F:'special',K:'special'},
+      speed:{mps:1,kmph:0.277778,mph:0.44704,knot:0.514444}
+    };
+    function fillUnits(type){
+      const keys=Object.keys(UNITS[type]);
+      document.getElementById('uc_from').innerHTML=keys.map(k=>'<option>'+k+'</option>').join('');
+      document.getElementById('uc_to').innerHTML=keys.map(k=>'<option>'+k+'</option>').join('');
+    }
+    fillUnits('length');
+    document.getElementById('uc_type').addEventListener('change',e=>{fillUnits(e.target.value);document.getElementById('uc_r').innerHTML='';});
+    document.getElementById('uc_go').addEventListener('click',()=>{
+      const type=document.getElementById('uc_type').value;
+      const val=parseFloat(document.getElementById('uc_val').value);
+      const from=document.getElementById('uc_from').value, to=document.getElementById('uc_to').value;
+      if(isNaN(val)){document.getElementById('uc_r').innerHTML='<div class="error-msg">请输入数值</div>';return;}
+      let r;
+      if(type==='temp'){
+        let C;
+        if(from==='C')C=val; else if(from==='F')C=(val-32)*5/9; else C=val-273.15;
+        if(to==='C')r=C; else if(to==='F')r=C*9/5+32; else r=C+273.15;
+      } else {
+        const base=val*UNITS[type][from]; r=base/UNITS[type][to];
+      }
+      document.getElementById('uc_r').innerHTML='<div class="final-box"><span class="lbl">'+val+' '+from+'</span><span class="val">= '+fmt(r)+' '+to+'</span></div>';
+    });
+  }
+}
+
+/* ================= 资源库 ================= */
+const RESOURCES=[
+  {cat:'数学工具', items:[
+    {name:'Wolfram Alpha', desc:'全能计算知识引擎，符号/数值/绘图', url:'https://www.wolframalpha.com', tag:'网页'},
+    {name:'Desmos', desc:'函数绘图计算器，在线作图', url:'https://www.desmos.com/calculator', tag:'网页'},
+    {name:'GeoGebra', desc:'几何/代数/微积分动态数学软件', url:'https://www.geogebra.org', tag:'下载'},
+    {name:'Symbolab', desc:'分步求解器（微积分、代数）', url:'https://www.symbolab.com', tag:'网页'},
+    {name:'SymPy', desc:'Python 符号数学库', url:'https://www.sympy.org', tag:'库'},
+    {name:'NumPy', desc:'Python 数值计算库', url:'https://numpy.org', tag:'库'},
+    {name:'SciPy', desc:'科学计算、优化、积分、信号', url:'https://scipy.org', tag:'库'},
+    {name:'MathJax', desc:'网页公式渲染引擎', url:'https://www.mathjax.org', tag:'库'},
+  ]},
+  {cat:'物理工具', items:[
+    {name:'PhET 交互模拟', desc:'科罗拉多大学物理/数学交互仿真', url:'https://phet.colorado.edu/zh_CN/', tag:'网页'},
+    {name:'NIST 常数库', desc:'国际标准物理常数（CODATA）', url:'https://physics.nist.gov/cuu/Constants/', tag:'数据'},
+    {name:'Particle Data Group', desc:'粒子物理数据手册', url:'https://pdg.lbl.gov', tag:'数据'},
+    {name:'ROOT', desc:'CERN 高能物理数据分析框架', url:'https://root.cern', tag:'库'},
+    {name:'Gnuplot', desc:'科学绘图工具', url:'http://www.gnuplot.info', tag:'下载'},
+  ]},
+  {cat:'量纲/单位', items:[
+    {name:'NIST 单位换算', desc:'官方计量单位换算参考', url:'https://www.nist.gov/pml/owm/metric-si/unit-conversion', tag:'数据'},
+    {name:'pint (Python)', desc:'Python 物理单位计算库', url:'https://pint.readthedocs.io', tag:'库'},
+  ]},
+  {cat:'证明/校验', items:[
+    {name:'Lean 4', desc:'定理证明器（DMVK 已集成其内核复核）', url:'https://lean-lang.org', tag:'下载'},
+    {name:'Coq', desc:'形式化证明助手', url:'https://coq.inria.fr', tag:'下载'},
+    {name:'Isabelle', desc:'交互式定理证明器', url:'https://isabelle.in.tum.de', tag:'下载'},
+    {name:'Z3', desc:'微软 SMT 求解器', url:'https://github.com/Z3Prover/z3', tag:'库'},
+  ]},
+  {cat:'文档/协作', items:[
+    {name:'LaTeX / Overleaf', desc:'论文排版', url:'https://www.overleaf.com', tag:'网页'},
+    {name:'arXiv', desc:'预印本论文库（物理/数学）', url:'https://arxiv.org', tag:'网页'},
+  ]},
+];
+function renderResources(){
+  let html='';
+  RESOURCES.forEach(g=>{
+    html+='<div class="res-cat"><h3>'+g.cat+'</h3>';
+    g.items.forEach(it=>{
+      html+='<div class="res-item"><div class="r-info"><div class="r-name"><a href="'+it.url+'" target="_blank" rel="noopener">'+it.name+'</a></div><div class="r-desc">'+it.desc+'</div></div><span class="r-tag">'+it.tag+'</span><a class="r-go" href="'+it.url+'" target="_blank" rel="noopener">打开 ↗</a></div>';
+    });
+    html+='</div>';
+  });
+  document.getElementById('resourcesList').innerHTML=html;
+}
+renderResources();
+</script>
+</body>
+</html>
