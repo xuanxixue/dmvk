@@ -135,6 +135,35 @@ stdio 上的 JSON-RPC 2.0，每行一条消息。提供 13 个工具：
 `/calculator` 和 `/proof` 保留为合并首页的标签入口；`/calculator.html` 与 `/proof_explorer.html` 可直接打开各自的独立页面，兼容 V1 页面入口。
 证明轨迹视图还提供按 `parent_steps` 绘制的步骤依赖图，以及对常见算术表达式生成的只读结构树。统一首页通过 `/trace` 显示服务端支持范围内的数学重放结果；独立 `proof_explorer.html` 对导入 JSON 只做结构和哈希链检查。两种视图都不会独立证明数学变换或认证轨迹来源。
 本地 HTTP 还提供 `POST /integrate` 与 `/integrate/check`（生成及复核积分证书）、`POST /sos` 与 `/sos/check`（生成及复核精确 Gram 证书）。请求分别使用 `input`/`variable` 与 `input`/`certificate` JSON 字段；只接受明确支持范围内的表达式/命题。
+`POST /mcp` 提供 MCP over HTTP（JSON-RPC 2.0，单条或批量均可），与 stdio MCP 复用同一 dispatch，暴露 13 个工具；所有响应带 CORS 头，支持浏览器端 MCP 客户端直连。
+`DMVK_BIND` 环境变量控制监听地址（默认 `127.0.0.1`，容器内设 `0.0.0.0`）；`PORT` 环境变量可指定端口（优先级低于 `--port`）。
+
+### 4. 在线部署（ModelScope 创空间）
+
+| 用途 | 地址 |
+|---|---|
+| 创空间主页 | https://www.modelscope.cn/studios/xuanxixue/dmvk |
+| 应用直接访问 | https://xuanxixue-dmvk.ms.show |
+| API 专用域名（脚本调用） | https://studio-xuanxixue-dmvk.api-inference.modelscope.net |
+
+Docker 类型创空间（端口 7860）部署本项目，服务同时提供网页工作台、HTTP API 与 MCP 端点。部署文件见 [`deploy/studio/`](./deploy/studio/)。
+
+> 平台网关行为：`.ms.show` 域名用默认 `curl` 访问 API 路径会返回 403，需带浏览器 UA/Accept，或改用 `api-inference` 专用域名并携带 `Authorization: Bearer <ModelScope Token>`。
+> 创空间镜像不含 Lean 与 Mathlib（体积远超容器限制），因此线上判定会如实降级为 `EXACT` / `CONDITIONAL` / `REFUTED` / `UNKNOWN` / `INVALID`，**不会伪造 `PROVEN`**；含 Lean 的完整版能力见本地部署。
+
+MCP 客户端配置：
+
+```json
+{
+  "mcpServers": {
+    "dmvk": {
+      "type": "http",
+      "url": "https://studio-xuanxixue-dmvk.api-inference.modelscope.net/mcp",
+      "headers": { "Authorization": "Bearer <你的 ModelScope Access Token>" }
+    }
+  }
+}
+```
 统一首页「校验器」标签已内置两个调用真实内核的入口：**SOS 非负性证书**（输入 `x^2 + 2*x + 1 >= 0` 等无约束不等式，调用 `/sos` 并展示 Gram 基与证书描述）与**符号积分证书**（输入被积表达式与变量，调用 `/integrate` 并展示原函数与求导复核结果）。两者均在离线时提示启动 `dmvk serve`，不做本地伪造。
 
 ---
