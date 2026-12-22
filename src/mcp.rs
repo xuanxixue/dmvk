@@ -284,6 +284,43 @@ pub fn serve_stdio() -> Result<(), String> {
     Ok(())
 }
 
+/// 处理一条 JSON-RPC 2.0 消息（供 HTTP/JSON 端点复用，与 stdio 同一 dispatch）。
+/// 输入已是 UTF-8 文本消息；通知返回 Ok(None)。返回值为响应 JSON 字符串。
+pub fn handle_message_text(text: &str) -> Result<Option<String>, String> {
+    let req = json::parse(text)?;
+    let id = req.get("id").cloned().unwrap_or(Json::Null);
+    let method = req.string("method").unwrap_or_default();
+    let is_notification = req.get("id").is_none();
+    if is_notification {
+        return Ok(None);
+    }
+    let resp = match dispatch(&method, req.get("params")) {
+        Ok(r) => json::obj(vec![
+            ("jsonrpc", json::s("2.0")),
+            ("id", id),
+            ("result", r),
+        ]),
+        Err((code, msg)) => error_response(id, code, &msg),
+    };
+    Ok(Some(resp.dump()))
+}
+
+/// 处理一批（JSON 数组）JSON-RPC 消息，返回响应 JSON 数组字符串。
+pub fn handle_batch_text(text: &str) -> Result<String, String> {
+    let v = json::parse(text)?;
+    let arr = match v.as_array() {
+        Some(a) => a.clone(),
+        None => return Ok(handle_message_text(text)?.unwrap_or_default()),
+    };
+    let mut out = Vec::new();
+    for item in &arr {
+        if let Some(r) = handle_message_text(&item.dump())? {
+            out.push(r);
+        }
+    }
+    Ok(format!("[{}]", out.join(",")))
+}
+
 fn error_response(id: Json, code: i32, msg: &str) -> Json {
     json::obj(vec![
         ("jsonrpc", json::s("2.0")),

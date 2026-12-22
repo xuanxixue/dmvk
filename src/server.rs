@@ -108,7 +108,7 @@ fn sos_check_json(input: &str, certificate: &str) -> Result<String, String> {
     ))
 }
 
-const MAX_BODY: usize = 64 * 1024;
+const MAX_BODY: usize = 256 * 1024;
 const MAX_HEADER: usize = 16 * 1024;
 
 pub struct Config {
@@ -125,7 +125,9 @@ struct State {
 
 pub fn serve(cfg: Config) -> Result<(), String> {
     let ledger = Ledger::open(&cfg.ledger_path)?;
-    let addr = format!("127.0.0.1:{}", cfg.port);
+    // 默认只绑定本机；设置 DMVK_BIND=0.0.0.0（或容器内运行时）才对外监听。
+    let bind = std::env::var("DMVK_BIND").unwrap_or_else(|_| "127.0.0.1".to_string());
+    let addr = format!("{}:{}", bind, cfg.port);
     let listener = TcpListener::bind(&addr)
         .map_err(|e| format!("无法监听 {}：{}", addr, e))?;
     println!("DMVK 本地服务已启动： http://{}", addr);
@@ -359,6 +361,38 @@ fn handle(mut s: TcpStream, st: &State) -> Result<(), String> {
                 }
             }
         }
+        // MCP over HTTP（Streamable HTTP 的 JSON 响应形态）：
+        // 同一 dispatch 与 stdio MCP 一致，单条或批量 JSON-RPC 均可。
+        ("POST", "/mcp") => {
+            let text = String::from_utf8_lossy(&body).to_string();
+            if text.trim().is_empty() {
+                return respond_cors(&mut s, 400, "application/json", br#"{"error":"empty request"}"#);
+            }
+            let trimmed = text.trim_start();
+            let result = if trimmed.starts_with('[') {
+                crate::mcp::handle_batch_text(&text)
+            } else {
+                crate::mcp::handle_message_text(&text).map(|opt| opt.unwrap_or_default())
+            };
+            match result {
+                Ok(j) => respond_cors(&mut s, 200, "application/json", j.as_bytes()),
+                Err(e) => {
+                    let j = format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{{\"code\":-32700,\"message\":{}}}}}",
+                        crate::cert::jstr(&e)
+                    );
+                    respond_cors(&mut s, 200, "application/json", j.as_bytes())
+                }
+            }
+        }
+        ("GET", "/mcp") | ("DELETE", "/mcp") => {
+            respond_cors(&mut s, 200, "application/json", br#"{"ok":true,"transport":"POST JSON-RPC 2.0 (MCP)"}"#)
+        }
+        ("OPTIONS", _) => {
+            let head = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version\r\nAccess-Control-Max-Age: 600\r\nConnection: close\r\n\r\n";
+            s.write_all(head.as_bytes()).and_then(|_| s.flush())
+                .map_err(|e| format!("写响应失败：{}", e))
+        }
         _ => respond(&mut s, 404, "application/json", br#"{"error":"not found"}"#),
     }
 }
@@ -379,8 +413,9 @@ fn respond(s: &mut TcpStream, code: u16, ctype: &str, body: &[u8]) -> Result<(),
         431 => "Request Header Fields Too Large",
         _ => "Error",
     };
+    // 公开只读/计算 API：允许跨域调用（跨域访问只提交输入，不涉及凭据）。
     let head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         code,
         reason,
         ctype,
@@ -390,6 +425,11 @@ fn respond(s: &mut TcpStream, code: u16, ctype: &str, body: &[u8]) -> Result<(),
         .and_then(|_| s.write_all(body))
         .and_then(|_| s.flush())
         .map_err(|e| format!("写响应失败：{}", e))
+}
+
+/// 与 respond 相同但带 CORS 开放头（MCP 端点可被浏览器端客户端调用）。
+fn respond_cors(s: &mut TcpStream, code: u16, ctype: &str, body: &[u8]) -> Result<(), String> {
+    respond(s, code, ctype, body)
 }
 
 /// 从 JSON 体中提取字符串字段（只支持顶层字符串值）

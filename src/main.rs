@@ -609,12 +609,19 @@ fn main() {
             }
         }
         "serve" => {
+            // 端口优先级：--port > 环境变量 PORT（云平台/容器注入）> 8377。
+            let env_port = std::env::var("PORT").ok().and_then(|v| v.parse::<u16>().ok());
             let port = args
                 .iter()
                 .position(|a| a == "--port")
                 .and_then(|i| args.get(i + 1))
                 .and_then(|v| v.parse::<u16>().ok())
+                .or(env_port)
                 .unwrap_or(8377);
+            // 云平台容器内需要对外监听；本地默认 DMVK_BIND 仍为 127.0.0.1。
+            if std::env::var("DMVK_BIND").is_err() && std::env::var("PORT").is_ok() {
+                std::env::set_var("DMVK_BIND", "0.0.0.0");
+            }
             let cfg = dmvk::server::Config {
                 port,
                 ledger_path: default_ledger(),

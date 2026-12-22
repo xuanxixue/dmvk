@@ -434,7 +434,8 @@ const $=id=>document.getElementById(id);
 function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
 function fmt(n){if(typeof n!=='number'||!isFinite(n))return String(n);const r=Math.round(n*1e12)/1e12;return String(r);}
 
-const DMVK_URL='http://127.0.0.1:8377';
+// 同源相对地址：本地 dmvk serve 时即同域；部署到创空间也自动指向当前域名。
+const DMVK_URL='';
 let kernelOnline=false;
 
 /* ================= Tab 切换 ================= */
