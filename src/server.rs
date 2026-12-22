@@ -1,10 +1,12 @@
 //! 零依赖本地 HTTP 服务。
 //!
-//! 只监听 127.0.0.1，只提供三个端点：
-//!   GET  /          —— 本地界面
-//!   POST /verify    —— 提交命题，返回 Verdict + 证书 + 审计记录
-//!   GET  /ledger    —— 审计链（含完整性校验结果）
-//!   GET  /health    —— 运行状态
+//! 只监听 127.0.0.1，提供本地界面、命题校验、轨迹、审计账本和健康检查端点。
+//!   GET  /, /calculator, /proof  —— 合并界面及兼容入口
+//!   GET  /calculator.html, /proof_explorer.html —— 独立兼容页面
+//!   POST /verify, /trace         —— 命题校验与推导轨迹
+//!   POST /integrate, /sos        —— 可复核积分与精确 SOS 证书
+//!   POST /integrate/check, /sos/check —— 复核导数证书与外部 Gram 证书
+//!   GET  /ledger, /health        —— 审计链与运行状态
 //!
 //! 不接受任何来自客户端的"结论"或"状态"字段——客户端只能提交输入字符串。
 
@@ -18,25 +20,91 @@ use std::sync::{Arc, Mutex};
 /// 为命题生成推导轨迹并返回 JSON（与 CLI `trace` 同源，共用内核真实运算）。
 /// 前端只读此 JSON，绝不反向生成结论。
 fn trace_for(input: &str, use_lean: bool) -> Result<String, String> {
-    let parsed = crate::parser::parse(input).map_err(|e| format!("解析失败：{}", e))?;
-    let lowered = crate::normalize::lower_claim(&parsed.claim.lhs, &parsed.claim.rhs)
-        .map_err(|e| format!("无法生成代数轨迹（表达式不可代数化）：{}", e))?;
-    let trace = crate::algebra_trace::trace_polynomial_identity(
-        input,
-        &crate::normalize::canon(&parsed.claim.lhs),
-        &crate::normalize::canon(&parsed.claim.rhs),
-        &lowered.lhs.num,
-        &lowered.rhs.num,
-        &lowered.vt,
-    );
-    let rep = kernel::verify(input, &Options { use_lean, max_points: 4000 });
-    let mut trace = trace;
-    trace.verdict = rep.verdict.name().to_string();
+    let trace = crate::algebra_trace::trace_input(input, use_lean)?;
     let (ok, _report) = trace.replay_verify();
+    let (math_replay_ok, math_report) = trace.verified_replay();
     Ok(format!(
-        "{{\"ok\":{},\"trace\":{}}}",
+        "{{\"ok\":{},\"integrity_ok\":{},\"math_replay_ok\":{},\"math_report\":{},\"trace\":{}}}",
         ok,
+        ok,
+        math_replay_ok,
+        crate::cert::jarr(&math_report),
         trace.to_json()
+    ))
+}
+
+fn parse_expression(input: &str) -> Result<crate::ast::Expr, String> {
+    crate::parser::parse(&format!("{} = 0", input))
+        .map(|parsed| parsed.claim.lhs)
+        .map_err(|e| format!("表达式解析失败：{}", e))
+}
+
+fn integration_json(input: &str, variable: &str) -> Result<String, String> {
+    if input.trim().is_empty() || input.len() > crate::parser::MAX_INPUT_BYTES {
+        return Err("积分表达式为空或超过长度上限".into());
+    }
+    if variable.is_empty() || variable.len() > 128
+        || !variable.chars().next().map(|c| c.is_ascii_alphabetic() || c == '_').unwrap_or(false)
+        || !variable.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err("变量名不是受支持的标识符".into());
+    }
+    let expr = parse_expression(input)?;
+    let result = crate::analysis::integrate_certified(&expr, variable)?;
+    Ok(format!(
+        "{{\"status\":\"CERTIFIED\",\"antiderivative\":{},\"verified\":true,\"certificate\":{}}}",
+        crate::cert::jstr(&result.antiderivative.to_string()),
+        result.certificate.to_json(),
+    ))
+}
+
+fn integration_check_json(certificate: &str) -> Result<String, String> {
+    let parsed = crate::risch::IntegrationCertificate::from_json(certificate)?;
+    parsed.verify()?;
+    Ok(format!(
+        "{{\"valid\":true,\"method\":\"differentiate candidate and compare exactly\"}}"
+    ))
+}
+
+fn sos_target(input: &str) -> Result<(crate::poly::Poly, crate::poly::VarTable), String> {
+    let parsed = crate::parser::parse(input).map_err(|e| format!("命题解析失败：{}", e))?;
+    if !parsed.claim.constraints.is_empty() {
+        return Err("SOS 上传证书只接受无显式约束命题".into());
+    }
+    let sign = match parsed.claim.rel {
+        crate::ast::Rel::Ge => 1,
+        crate::ast::Rel::Le => -1,
+        _ => return Err("SOS 只接受 >= 或 <= 命题".into()),
+    };
+    let lowered = crate::normalize::lower_claim(&parsed.claim.lhs, &parsed.claim.rhs)
+        .map_err(|e| format!("不能下降到普通多项式：{}", e))?;
+    if !lowered.rules.is_empty() || !lowered.opaque_notes.is_empty()
+        || !lowered.lhs.den.as_constant().map(|q| q == crate::rational::Rational::one()).unwrap_or(false)
+        || !lowered.rhs.den.as_constant().map(|q| q == crate::rational::Rational::one()).unwrap_or(false)
+    {
+        return Err("SOS 只接受未经有理交叉相乘或不透明改写的多项式差".into());
+    }
+    let diff = lowered.lhs.num.sub(&lowered.rhs.num).map_err(|e| e.to_string())?;
+    let target = if sign == 1 { diff } else { diff.scale(&crate::rational::Rational::from_i64(-1)) };
+    Ok((target, lowered.vt))
+}
+
+fn sos_certificate_json(input: &str) -> Result<String, String> {
+    let (target, vt) = sos_target(input)?;
+    let cert = crate::sos::prove_nonneg(&target, &vt)?;
+    Ok(format!(
+        "{{\"status\":\"CERTIFIED\",\"certificate\":{},\"description\":{}}}",
+        crate::sos::gram_certificate_to_json(&cert),
+        crate::cert::jstr(&cert.description),
+    ))
+}
+
+fn sos_check_json(input: &str, certificate: &str) -> Result<String, String> {
+    let (target, vt) = sos_target(input)?;
+    let cert = crate::sos::verify_gram_json(&target, &vt, certificate)?;
+    Ok(format!(
+        "{{\"valid\":true,\"basis_size\":{},\"description\":{}}}",
+        cert.basis.len(), crate::cert::jstr(&cert.description),
     ))
 }
 
@@ -143,13 +211,18 @@ fn handle(mut s: TcpStream, st: &State) -> Result<(), String> {
             });
             respond(&mut s, 200, "text/html; charset=utf-8", &ui)
         }
-        ("GET", "/calculator") | ("GET", "/calculator.html")
-        | ("GET", "/proof") | ("GET", "/proof_explorer.html") => {
-            // 统一入口：所有子功能已合并进 index.html，旧路径重定向回首页
+        ("GET", "/calculator") | ("GET", "/proof") => {
+            // 合并入口：兼容路径会由 index.html 自动切换到对应标签。
             let ui = std::fs::read(&st.cfg.ui_path).unwrap_or_else(|_| {
                 b"<h1>UI file missing</h1>".to_vec()
             });
             respond(&mut s, 200, "text/html; charset=utf-8", &ui)
+        }
+        ("GET", "/calculator.html") => {
+            respond_ui_asset(&mut s, &st.cfg.ui_path, "calculator.html")
+        }
+        ("GET", "/proof_explorer.html") => {
+            respond_ui_asset(&mut s, &st.cfg.ui_path, "proof_explorer.html")
         }
         ("GET", "/health") => {
             let lean = crate::lean::probe();
@@ -183,6 +256,40 @@ fn handle(mut s: TcpStream, st: &State) -> Result<(), String> {
                 items.join(",")
             );
             respond(&mut s, 200, "application/json", j.as_bytes())
+        }
+        ("POST", "/integrate") => {
+            let text = String::from_utf8_lossy(&body).to_string();
+            let input = extract_json_string(&text, "input").ok_or_else(|| "missing input field".to_string());
+            let variable = extract_json_string(&text, "variable").unwrap_or_else(|| "x".to_string());
+            match input.and_then(|v| integration_json(&v, &variable)) {
+                Ok(j) => respond(&mut s, 200, "application/json", j.as_bytes()),
+                Err(e) => respond(&mut s, 400, "application/json", format!("{{\"error\":{}}}", crate::cert::jstr(&e)).as_bytes()),
+            }
+        }
+        ("POST", "/integrate/check") => {
+            let text = String::from_utf8_lossy(&body).to_string();
+            let certificate = extract_json_value(&text, "certificate").ok_or_else(|| "missing certificate field".to_string());
+            match certificate.and_then(|v| integration_check_json(&v)) {
+                Ok(j) => respond(&mut s, 200, "application/json", j.as_bytes()),
+                Err(e) => respond(&mut s, 400, "application/json", format!("{{\"error\":{}}}", crate::cert::jstr(&e)).as_bytes()),
+            }
+        }
+        ("POST", "/sos") => {
+            let text = String::from_utf8_lossy(&body).to_string();
+            let input = extract_json_string(&text, "input").ok_or_else(|| "missing input field".to_string());
+            match input.and_then(|v| sos_certificate_json(&v)) {
+                Ok(j) => respond(&mut s, 200, "application/json", j.as_bytes()),
+                Err(e) => respond(&mut s, 400, "application/json", format!("{{\"error\":{}}}", crate::cert::jstr(&e)).as_bytes()),
+            }
+        }
+        ("POST", "/sos/check") => {
+            let text = String::from_utf8_lossy(&body).to_string();
+            let input = extract_json_string(&text, "input").ok_or_else(|| "missing input field".to_string());
+            let certificate = extract_json_value(&text, "certificate").ok_or_else(|| "missing certificate field".to_string());
+            match input.and_then(|v| certificate.and_then(|c| sos_check_json(&v, &c))) {
+                Ok(j) => respond(&mut s, 200, "application/json", j.as_bytes()),
+                Err(e) => respond(&mut s, 400, "application/json", format!("{{\"error\":{}}}", crate::cert::jstr(&e)).as_bytes()),
+            }
         }
         ("POST", "/verify") => {
             let text = String::from_utf8_lossy(&body).to_string();
@@ -256,6 +363,14 @@ fn handle(mut s: TcpStream, st: &State) -> Result<(), String> {
     }
 }
 
+fn respond_ui_asset(s: &mut TcpStream, ui_path: &PathBuf, name: &str) -> Result<(), String> {
+    let path = ui_path.with_file_name(name);
+    match std::fs::read(path) {
+        Ok(ui) => respond(s, 200, "text/html; charset=utf-8", &ui),
+        Err(_) => respond(s, 404, "text/plain; charset=utf-8", b"UI asset not found"),
+    }
+}
+
 fn respond(s: &mut TcpStream, code: u16, ctype: &str, body: &[u8]) -> Result<(), String> {
     let reason = match code {
         200 => "OK",
@@ -310,6 +425,14 @@ fn extract_json_string(body: &str, key: &str) -> Option<String> {
     None
 }
 
+fn extract_json_value(body: &str, key: &str) -> Option<String> {
+    let value = crate::json::parse(body).ok()?;
+    match value.get(key)? {
+        crate::json::Json::Str(s) => Some(s.clone()),
+        other => Some(other.dump()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -337,5 +460,42 @@ mod tests {
             extract_json_string(r#"{"input":"\u00e9"}"#, "input").unwrap(),
             "é"
         );
+    }
+
+    #[test]
+    fn certified_integral_json_round_trips_and_rejects_tampering() {
+        let result = crate::json::parse(&integration_json("1/(x^2+1)^2", "x").unwrap()).unwrap();
+        assert_eq!(result.string("status").as_deref(), Some("CERTIFIED"));
+        let certificate = result.get("certificate").unwrap().dump();
+        assert!(integration_check_json(&certificate).unwrap().contains("true"));
+        let mut parsed = crate::risch::IntegrationCertificate::from_json(&certificate).unwrap();
+        parsed.antiderivative = crate::ast::Expr::num(0);
+        assert!(integration_check_json(&parsed.to_json()).is_err());
+    }
+
+    #[test]
+    fn sos_json_api_round_trips_external_gram_certificate() {
+        let response = crate::json::parse(&sos_certificate_json("x^2+2*x*y+y^2 >= 0").unwrap()).unwrap();
+        assert_eq!(response.string("status").as_deref(), Some("CERTIFIED"));
+        let certificate = response.get("certificate").unwrap().dump();
+        assert!(sos_check_json("x^2+2*x*y+y^2 >= 0", &certificate).unwrap().contains("true"));
+        assert!(sos_check_json("x^2+2*x*y+y^2 >= 0", r#"{"basis":[[0,0],[1,0]],"gram":[["1","0"],["0","1"]]}"#).is_err());
+    }
+
+    #[test]
+    fn derivative_trace_api_recomputes_without_proposition_verdict() {
+        let response = crate::json::parse(&trace_for("d/dx x^3 + 2*x*y", false).unwrap()).unwrap();
+        assert_eq!(response.get("math_replay_ok"), Some(&crate::json::Json::Bool(true)));
+        let trace = response.get("trace").unwrap();
+        assert_eq!(trace.string("verdict").as_deref(), Some(""));
+        let steps = trace.get("steps").unwrap().as_array().unwrap();
+        assert_eq!(steps[1].string("output_ast").as_deref(), Some("3*x^2 + 2*y"));
+        assert!(trace_for("d/dx 1/x", false).is_err());
+        assert!(trace_for("d/de e^2", false).is_err());
+    }
+
+    #[test]
+    fn rational_trace_api_rejects_discarding_denominators() {
+        assert!(trace_for("1/x = 1/y", false).is_err());
     }
 }

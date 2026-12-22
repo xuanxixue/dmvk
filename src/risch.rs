@@ -1,9 +1,10 @@
 //! Exact integration for a bounded subset of univariate rational functions.
 //!
 //! This module is not a general Risch algorithm. It integrates polynomial
-//! quotients whose proper-fraction denominator factors completely over the
-//! rationals into linear factors (including repeated poles), plus a narrow
-//! irreducible-quadratic case. Every returned candidate is differentiated and
+//! quotients whose proper-fraction denominator can be decomposed into rational
+//! linear and irreducible quadratic factors (including repeated poles).
+//! Factor discovery is bounded; unsupported irreducible factors remain errors.
+//! Every returned candidate is differentiated and
 //! checked by the kernel; unsupported factorizations remain errors.
 
 use crate::ast::Expr;
@@ -16,6 +17,67 @@ use crate::rational::Rational;
 pub struct RationalFunc {
     pub num: Vec<Rational>,
     pub den: Vec<Rational>,
+}
+
+/// Re-checkable certificate for an antiderivative in the supported rational
+/// function subset. The certificate stores the original expression and the
+/// candidate; verification differentiates the candidate and asks the exact
+/// kernel to compare it with the integrand. This is an audit object, not a
+/// general Risch proof object.
+#[derive(Clone, Debug)]
+pub struct IntegrationCertificate {
+    pub integrand: Expr,
+    pub antiderivative: Expr,
+    pub variable: String,
+}
+
+impl IntegrationCertificate {
+    pub fn verify(&self) -> Result<(), String> {
+        verify_candidate(&self.integrand, &self.antiderivative, &self.variable)
+    }
+
+    /// Portable certificate payload; it records the claim and candidate, while
+    /// verification always recomputes the derivative and exact equivalence.
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"scheme\":\"dmvk-integration-derivative-v1\",\"integrand\":{},\"antiderivative\":{},\"variable\":{}}}",
+            crate::json::quote(&self.integrand.to_string()),
+            crate::json::quote(&self.antiderivative.to_string()),
+            crate::json::quote(&self.variable),
+        )
+    }
+
+    pub fn from_json(input: &str) -> Result<Self, String> {
+        let value = crate::json::parse(input).map_err(|e| format!("invalid integration certificate JSON: {}", e))?;
+        if value.string("scheme").as_deref() != Some("dmvk-integration-derivative-v1") {
+            return Err("unsupported integration certificate scheme".into());
+        }
+        let integrand_text = value.string("integrand").ok_or("certificate integrand must be a string")?;
+        let antiderivative_text = value.string("antiderivative").ok_or("certificate antiderivative must be a string")?;
+        let variable = value.string("variable").ok_or("certificate variable must be a string")?;
+        if variable.is_empty() || variable.len() > 128
+            || !variable.chars().next().map(|c| c.is_ascii_alphabetic() || c == '_').unwrap_or(false)
+            || !variable.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Err("certificate variable is not a supported identifier".into());
+        }
+        let parse_expr = |text: &str| {
+            crate::parser::parse(&format!("{} = 0", text))
+                .map(|parsed| parsed.claim.lhs)
+                .map_err(|e| format!("certificate expression parse failed: {}", e))
+        };
+        Ok(Self {
+            integrand: parse_expr(&integrand_text)?,
+            antiderivative: parse_expr(&antiderivative_text)?,
+            variable,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CertifiedIntegral {
+    pub antiderivative: Expr,
+    pub certificate: IntegrationCertificate,
 }
 
 impl RationalFunc {
@@ -126,12 +188,44 @@ fn coeffs_to_expr(c: &[Rational], var: &str) -> Expr {
 
 /// Integrate P(x)/Q(x) with exact rational coefficients.
 pub fn integrate_rational(num: &[Rational], den: &[Rational], var: &str) -> Result<Expr, String> {
+    Ok(integrate_rational_certified(num, den, var)?.antiderivative)
+}
+
+/// Integrate an exact rational function and return a certificate that can be
+/// independently rechecked by calling IntegrationCertificate::verify.
+pub fn integrate_rational_certified(
+    num: &[Rational],
+    den: &[Rational],
+    var: &str,
+) -> Result<CertifiedIntegral, String> {
     let mut numerator = num.to_vec();
     let mut denominator = den.to_vec();
     trim(&mut numerator);
     trim(&mut denominator);
     if is_zero_poly(&denominator) {
         return Err("分母恒为零".into());
+    }
+
+    // A logarithmic derivative is integrable without factoring the
+    // denominator. This also covers irreducible factors outside the bounded
+    // linear/quadratic factor search below: c * Q'/Q = c * d(ln|Q|)/dx.
+    if let Some(scale) = proportional_polynomial(&numerator, &poly_derivative(&denominator)) {
+        let polynomial = coeffs_to_expr(&denominator, var);
+        let antiderivative = Expr::mul(
+            Expr::Num(scale),
+            Expr::call("ln", vec![Expr::call("abs", vec![polynomial])]),
+        );
+        let original = Expr::div(
+            coeffs_to_expr(&numerator, var),
+            coeffs_to_expr(&denominator, var),
+        );
+        let certificate = IntegrationCertificate {
+            integrand: original,
+            antiderivative: antiderivative.clone(),
+            variable: var.to_string(),
+        };
+        certificate.verify()?;
+        return Ok(CertifiedIntegral { antiderivative, certificate });
     }
 
     let (quotient, remainder) = poly_div(&numerator, &denominator);
@@ -141,8 +235,13 @@ pub fn integrate_rational(num: &[Rational], den: &[Rational], var: &str) -> Resu
     }
 
     let original = Expr::div(coeffs_to_expr(&numerator, var), coeffs_to_expr(&denominator, var));
-    verify_candidate(&original, &result, var)?;
-    Ok(result)
+    let certificate = IntegrationCertificate {
+        integrand: original,
+        antiderivative: result.clone(),
+        variable: var.to_string(),
+    };
+    certificate.verify()?;
+    Ok(CertifiedIntegral { antiderivative: result, certificate })
 }
 
 fn integrate_poly(c: &[Rational], var: &str) -> Expr {
@@ -164,43 +263,114 @@ fn integrate_poly(c: &[Rational], var: &str) -> Expr {
     sum
 }
 
-/// Integrate a proper fraction if Q is a product of rational linear factors,
-/// or a single irreducible quadratic with rational square completion.
-fn integrate_proper(rem: &[Rational], den: &[Rational], var: &str) -> Result<Expr, String> {
-    let roots = rational_roots_complete(den);
-    if !roots.is_empty() {
-        let mut factors = Vec::new();
-        for root in roots {
-            let mut remaining = den.to_vec();
-            let mut multiplicity = 0;
-            while let Some(next) = div_linear_exact(&remaining, &root) {
-                remaining = next;
-                multiplicity += 1;
-            }
-            if multiplicity > 0 {
-                factors.push((root, multiplicity));
-            }
-            if deg(&remaining) == deg(den) {
-                return Err("分母线性因子提取失败".into());
-            }
-        }
-        let mut check = den.to_vec();
-        for (root, multiplicity) in &factors {
-            for _ in 0..*multiplicity {
-                check = div_linear_exact(&check, root)
-                    .ok_or_else(|| "分母未能完全分解为有理一次因子".to_string())?;
-            }
-        }
-        if deg(&check) != 0 {
-            return Err("分母未能完全分解为有理一次因子".into());
-        }
-        return integrate_linear_factors(rem, den, &factors, var);
-    }
+#[derive(Clone, Debug)]
+struct Factor {
+    coefficients: Vec<Rational>,
+    multiplicity: usize,
+}
 
-    if deg(den) == 2 {
-        return integrate_irreducible_quadratic(rem, den, var);
+/// Integrate using exact coefficient matching for mixed linear and quadratic
+/// partial fractions, including repeated factors.
+fn integrate_proper(rem: &[Rational], den: &[Rational], var: &str) -> Result<Expr, String> {
+    let mut factors = Vec::new();
+    factor_supported(den, &mut factors)?;
+    integrate_factors(rem, den, &factors, var)
+}
+
+fn monic(poly: &[Rational]) -> Vec<Rational> {
+    let mut p = poly.to_vec();
+    trim(&mut p);
+    if !is_zero_poly(&p) {
+        let lead = p[deg(&p)].clone();
+        for c in &mut p { *c = &*c / &lead; }
     }
-    Err("有理积分子集仅支持有理一次因子或单个不可约二次因子；该分母无法完整分解".into())
+    p
+}
+
+fn poly_derivative(poly: &[Rational]) -> Vec<Rational> {
+    if poly.len() < 2 { return vec![Rational::zero()]; }
+    (1..poly.len()).map(|i| &poly[i] * &Rational::from_i64(i as i64)).collect()
+}
+
+fn proportional_polynomial(a: &[Rational], b: &[Rational]) -> Option<Rational> {
+    let mut a = a.to_vec();
+    let mut b = b.to_vec();
+    trim(&mut a);
+    trim(&mut b);
+    if is_zero_poly(&b) || a.len() != b.len() {
+        return None;
+    }
+    let pivot = (0..b.len()).rev().find(|&i| !b[i].is_zero())?;
+    let scale = &a[pivot] / &b[pivot];
+    a.iter().zip(&b).all(|(left, right)| left == &(right * &scale)).then_some(scale)
+}
+
+fn poly_gcd(a: &[Rational], b: &[Rational]) -> Vec<Rational> {
+    let mut a = a.to_vec();
+    let mut b = b.to_vec();
+    while !is_zero_poly(&b) {
+        let (_, r) = poly_div(&a, &b);
+        a = b;
+        b = r;
+    }
+    monic(&a)
+}
+
+fn add_factor(factors: &mut Vec<Factor>, coefficients: Vec<Rational>) {
+    if let Some(existing) = factors.iter_mut().find(|f| f.coefficients == coefficients) {
+        existing.multiplicity += 1;
+    } else {
+        factors.push(Factor { coefficients, multiplicity: 1 });
+    }
+}
+
+/// Rational roots plus square-free splitting discover repeated irreducible
+/// quadratics. A square-free residual of degree > 2 is unsupported.
+fn factor_supported(poly: &[Rational], factors: &mut Vec<Factor>) -> Result<(), String> {
+    let mut remaining = monic(poly);
+    if deg(&remaining) > 32 {
+        return Err("有理积分的分母次数超过 32 的资源上限".into());
+    }
+    for root in rational_roots_complete(&remaining) {
+        while let Some(next) = div_linear_exact(&remaining, &root) {
+            add_factor(factors, vec![-&root, Rational::one()]);
+            remaining = next;
+        }
+    }
+    if deg(&remaining) == 0 { return Ok(()); }
+    if deg(&remaining) == 2 {
+        let disc = &remaining[1] * &remaining[1]
+            - &(Rational::from_i64(4) * &remaining[0] * &remaining[2]);
+        if disc.is_neg() {
+            add_factor(factors, remaining);
+            return Ok(());
+        }
+        return Err("二次分母尚未分解为受支持的实线性因子".into());
+    }
+    // Split even quartics x^4 + p*x^2 + q when their quadratic
+    // discriminant is a rational square, then validate both factors.
+    if deg(&remaining) == 4 && remaining[1].is_zero() && remaining[3].is_zero() {
+        let p = remaining[2].clone();
+        let q = remaining[0].clone();
+        let discriminant = &p * &p - &(Rational::from_i64(4) * &q);
+        if let Some(root) = rational_sqrt_pos(&discriminant) {
+            let two = Rational::from_i64(2);
+            let left = vec![(&p + &root) / &two, Rational::zero(), Rational::one()];
+            let right = vec![(&p - &root) / &two, Rational::zero(), Rational::one()];
+            factor_supported(&left, factors)?;
+            factor_supported(&right, factors)?;
+            return Ok(());
+        }
+    }
+    let repeated = poly_gcd(&remaining, &poly_derivative(&remaining));
+    if deg(&repeated) > 0 {
+        let (quotient, remainder) = poly_div(&remaining, &repeated);
+        if !is_zero_poly(&remainder) { return Err("平方自由分解余式非零".into()); }
+        factor_supported(&repeated, factors)?;
+        factor_supported(&quotient, factors)?;
+        return Ok(());
+    }
+    Err("分母含尚不支持分解的高次平方自由因子；未宣称不可初等积分".into())
 }
 
 /// Use the rational-root theorem only as a candidate generator, then divide
@@ -223,32 +393,37 @@ fn rational_roots_complete(poly: &[Rational]) -> Vec<Rational> {
     roots
 }
 
-fn integrate_linear_factors(
+fn integrate_factors(
     rem: &[Rational],
     den: &[Rational],
-    factors: &[(Rational, usize)],
+    factors: &[Factor],
     var: &str,
 ) -> Result<Expr, String> {
     let n = deg(den);
     let mut basis = Vec::with_capacity(n);
-    for (root, multiplicity) in factors {
+    for factor in factors {
         let mut reduced = den.to_vec();
-        for order in 1..=*multiplicity {
-            reduced = div_linear_exact(&reduced, root)
-                .ok_or_else(|| "内部错误：线性因子除法失败".to_string())?;
-            basis.push((root.clone(), order, reduced.clone()));
+        for order in 1..=factor.multiplicity {
+            let (quotient, remainder) = poly_div(&reduced, &factor.coefficients);
+            if !is_zero_poly(&remainder) { return Err("部分分式因子除法余式非零".into()); }
+            reduced = quotient;
+            for power in 0..deg(&factor.coefficients) {
+                let mut shifted = vec![Rational::zero(); power];
+                shifted.extend(reduced.iter().cloned());
+                basis.push((factor, order, power, shifted));
+            }
         }
     }
     if basis.len() != n {
-        return Err("分母线性因子重数与次数不匹配".into());
+        return Err("分母因子重数与次数不匹配".into());
     }
 
     // Solve rem = sum A_(r,k) * den/(x-r)^k over Q exactly.
     let mut augmented = vec![vec![Rational::zero(); n + 1]; n];
     for row in 0..n {
         for col in 0..n {
-            if row < basis[col].2.len() {
-                augmented[row][col] = basis[col].2[row].clone();
+            if row < basis[col].3.len() {
+                augmented[row][col] = basis[col].3[row].clone();
             }
         }
         if row < rem.len() {
@@ -258,21 +433,24 @@ fn integrate_linear_factors(
     let coefficients = solve_square(augmented)?;
 
     let mut sum = Expr::num(0);
-    for ((root, order, _), coefficient) in basis.iter().zip(coefficients) {
+    for ((factor, order, power, _), coefficient) in basis.iter().zip(coefficients) {
         if coefficient.is_zero() {
             continue;
         }
-        let offset = Expr::sub(Expr::sym(var), Expr::Num(root.clone()));
-        let term = if *order == 1 {
+        let term = if deg(&factor.coefficients) == 2 {
+            let mut numerator = vec![Rational::zero(); 2];
+            numerator[*power] = coefficient;
+            integrate_quadratic_power(&numerator, &factor.coefficients, *order, var)?
+        } else if *order == 1 {
             Expr::mul(
                 Expr::Num(coefficient),
-                Expr::call("ln", vec![Expr::call("abs", vec![offset])]),
+                Expr::call("ln", vec![Expr::call("abs", vec![coeffs_to_expr(&factor.coefficients, var)])]),
             )
         } else {
             let divisor = Rational::from_i64(1 - *order as i64);
             Expr::div(
                 Expr::Num(&coefficient / &divisor),
-                Expr::pow(offset, Expr::num((*order - 1) as i64)),
+                Expr::pow(coeffs_to_expr(&factor.coefficients, var), Expr::num((*order - 1) as i64)),
             )
         };
         sum = Expr::add(sum, term);
@@ -304,13 +482,13 @@ fn solve_square(mut a: Vec<Vec<Rational>>) -> Result<Vec<Rational>, String> {
     Ok((0..n).map(|i| a[i][n].clone()).collect())
 }
 
-fn integrate_irreducible_quadratic(rem: &[Rational], den: &[Rational], var: &str) -> Result<Expr, String> {
+fn integrate_quadratic_power(rem: &[Rational], den: &[Rational], order: usize, var: &str) -> Result<Expr, String> {
     let a = den[2].clone();
     let b = den[1].clone();
     let c = den[0].clone();
     let disc = &b * &b - &(Rational::from_i64(4) * &a * &c);
     if !disc.is_neg() {
-        return Err("二次分母含有理根但无法生成完整线性分解".into());
+        return Err("二次部分分式要求负判别式".into());
     }
     let p = rem.get(1).cloned().unwrap_or_else(Rational::zero);
     let q = rem.first().cloned().unwrap_or_else(Rational::zero);
@@ -319,13 +497,18 @@ fn integrate_irreducible_quadratic(rem: &[Rational], den: &[Rational], var: &str
     let mut result = Expr::num(0);
     if !alpha.is_zero() {
         let polynomial = coeffs_to_expr(den, var);
-        result = Expr::add(
-            result,
+        let term = if order == 1 {
             Expr::mul(
                 Expr::Num(alpha),
                 Expr::call("ln", vec![Expr::call("abs", vec![polynomial])]),
-            ),
-        );
+            )
+        } else {
+            Expr::div(
+                Expr::Num(&alpha / &Rational::from_i64(1 - order as i64)),
+                Expr::pow(polynomial, Expr::num((order - 1) as i64)),
+            )
+        };
+        result = Expr::add(result, term);
     }
     if !beta.is_zero() {
         let four = Rational::from_i64(4);
@@ -333,15 +516,28 @@ fn integrate_irreducible_quadratic(rem: &[Rational], den: &[Rational], var: &str
         let k = rational_sqrt_pos(&k2)
             .ok_or_else(|| "不可约二次的平方完成含无理平方根，当前有理系数层不支持".to_string())?;
         let shift = &b / &(Rational::from_i64(2) * &a);
-        let coeff = &beta / &(&a * &k);
-        let arg = Expr::div(
-            Expr::add(Expr::sym(var), Expr::Num(shift)),
-            Expr::Num(k),
-        );
-        result = Expr::add(
-            result,
-            Expr::mul(Expr::Num(coeff), Expr::call("atan", vec![arg])),
-        );
+        let coeff = Rational::one() / &(&a * &k);
+        let centered = Expr::add(Expr::sym(var), Expr::Num(shift));
+        let arg = Expr::div(centered.clone(), Expr::Num(k));
+        let mut reciprocal_integral = Expr::mul(Expr::Num(coeff), Expr::call("atan", vec![arg]));
+        // J_m = t/[2*a*k²*(m-1)*Q^(m-1)]
+        //       + (2m-3)/[2*a*k²*(m-1)] * J_(m-1).
+        // This Hermite recurrence removes repeated quadratic poles exactly.
+        for m in 2..=order {
+            let divisor = Rational::from_i64(2 * (m as i64 - 1)) * &a * &k2;
+            let rational_term = Expr::div(
+                centered.clone(),
+                Expr::mul(
+                    Expr::Num(divisor.clone()),
+                    Expr::pow(coeffs_to_expr(den, var), Expr::num((m - 1) as i64)),
+                ),
+            );
+            reciprocal_integral = Expr::add(rational_term, Expr::mul(
+                Expr::Num(Rational::from_i64(2 * m as i64 - 3) / &divisor),
+                reciprocal_integral,
+            ));
+        }
+        result = Expr::add(result, Expr::mul(Expr::Num(beta), reciprocal_integral));
     }
     Ok(result)
 }
@@ -360,11 +556,17 @@ fn rational_sqrt_pos(q: &Rational) -> Option<Rational> {
 /// Lower a Math IR expression to a univariate rational function and integrate
 /// it if both numerator and denominator contain only the requested variable.
 pub fn integrate_expr(e: &Expr, var: &str) -> Result<Expr, String> {
+    Ok(integrate_expr_certified(e, var)?.antiderivative)
+}
+
+/// Expression-level entry point returning the exact derivative-check
+/// certificate alongside the antiderivative.
+pub fn integrate_expr_certified(e: &Expr, var: &str) -> Result<CertifiedIntegral, String> {
     let mut lowerer = crate::normalize::Lowerer::new();
     let rf = lowerer.lower(e).map_err(|m| format!("无法下降为有理函数：{m}"))?;
     let num = poly_to_coeffs(&rf.num, &lowerer, var)?;
     let den = poly_to_coeffs(&rf.den, &lowerer, var)?;
-    integrate_rational(&num, &den, var)
+    integrate_rational_certified(&num, &den, var)
 }
 
 fn poly_to_coeffs(poly: &Poly, lowerer: &crate::normalize::Lowerer, var: &str) -> Result<Vec<Rational>, String> {
@@ -396,6 +598,10 @@ pub(crate) fn verify_candidate(original: &Expr, candidate: &Expr, var: &str) -> 
     let derivative = crate::calculus::diff(candidate, var)
         .map_err(|e| format!("候选原函数求导失败：{e}"))?;
     let normalized = rewrite_log_abs_derivative(&derivative.expr);
+    // A derivative identity alone cannot certify an antiderivative on the
+    // integrand domain: simplification can erase poles from the candidate.
+    // Check these obligations before any cancellation or equality test.
+    let assumptions = verify_candidate_domain(original, candidate, &derivative.expr, &normalized, var)?;
 
     // For rational candidates, clear denominators first. This lets the kernel
     // compare exact polynomials without confusing equivalent pole forms.
@@ -428,8 +634,13 @@ pub(crate) fn verify_candidate(original: &Expr, candidate: &Expr, var: &str) -> 
         return Err(format!("候选原函数的导数未获精确复核：{}", report.headline));
     }
 
+    let relation = if assumptions.is_empty() {
+        format!("{} = {}", normalized, original)
+    } else {
+        format!("{} = {} where {}", normalized, original, assumptions.join(", "))
+    };
     let report = crate::kernel::verify(
-        &format!("{} = {}", normalized, original),
+        &relation,
         &crate::kernel::Options { use_lean: false, max_points: 2000 },
     );
     if matches!(report.verdict, crate::kernel::Verdict::Exact | crate::kernel::Verdict::Proven) {
@@ -437,6 +648,63 @@ pub(crate) fn verify_candidate(original: &Expr, candidate: &Expr, var: &str) -> 
     } else {
         Err(format!("候选原函数的导数未获精确复核：{}", report.headline))
     }
+}
+
+/// Check that a candidate and its derivative introduce no domain restriction
+/// beyond the integrand. Nonzero polynomial obligations may be factored
+/// differently: exact gcd stripping proves zero-set inclusion without solving
+/// for roots or expanding large denominator powers.
+fn verify_candidate_domain(
+    original: &Expr, candidate: &Expr, derivative: &Expr, normalized: &Expr, var: &str,
+) -> Result<Vec<String>, String> {
+    use crate::domain::{domain_of, Cond};
+    let available = domain_of(original);
+    let mut required = domain_of(candidate);
+    required.extend(domain_of(derivative));
+    required.extend(domain_of(normalized));
+    let parse_key = |text: &str| {
+        crate::parser::parse(&format!("{} = 0", text)).ok().map(|p| p.claim.lhs)
+    };
+    let nonzero_factors: Vec<Vec<Rational>> = available.iter().filter_map(|c| {
+        if matches!(c, Cond::NonZero(_) | Cond::Pos(_)) {
+            let e = parse_key(c.expr_key())?;
+            rational_expr_from_input(&e, var).ok().map(|(num, _)| num)
+        } else { None }
+    }).collect();
+    for obligation in &required {
+        if available.contains(obligation) { continue; }
+        let stronger_positive = available.contains(&Cond::Pos(obligation.expr_key().to_string()));
+        if stronger_positive && matches!(obligation, Cond::NonZero(_) | Cond::NonNeg(_)) { continue; }
+        if let Cond::NonZero(text) = obligation {
+            if let Some(e) = parse_key(text) {
+                if let Ok((mut needed, _)) = rational_expr_from_input(&e, var) {
+                    if !is_zero_poly(&needed) {
+                        for factor in &nonzero_factors {
+                            if is_zero_poly(factor) { continue; }
+                            loop {
+                                let shared = poly_gcd(&needed, factor);
+                                if deg(&shared) == 0 { break; }
+                                needed = poly_div(&needed, &shared).0;
+                            }
+                        }
+                        if deg(&needed) == 0 { continue; }
+                    }
+                }
+            }
+        }
+        return Err(format!("候选原函数或导数引入未被原式覆盖的定义域条件：{}", obligation.describe()));
+    }
+    let mut assumptions = Vec::new();
+    for condition in available.union(&required) {
+        match condition {
+            Cond::InUnit(key) => {
+                assumptions.push(format!("({}) >= -1", key));
+                assumptions.push(format!("({}) <= 1", key));
+            }
+            _ => assumptions.push(condition.describe()),
+        }
+    }
+    Ok(assumptions)
 }
 
 /// d ln|u| = sign(u) du / |u| = du/u for u != 0. The excluded points are
@@ -514,12 +782,28 @@ mod tests {
     }
 
     #[test]
+    fn integrates_logarithmic_derivative_without_factoring_cubic() {
+        // (3*x^2+2)/(x^3+2*x+5) = d/dx ln|x^3+2*x+5|. The
+        // denominator has no rational root, so the bounded factor search
+        // cannot decompose it into supported linear/quadratic factors.
+        let result = integrate_rational_certified(
+            &[r(2), r(0), r(3)],
+            &[r(5), r(2), r(0), r(1)],
+            "x",
+        ).unwrap();
+        assert!(result.antiderivative.to_string().contains("ln"));
+        result.certificate.verify().unwrap();
+    }
+
+    #[test]
     fn integrates_repeated_linear_poles() {
         // x/(x-1)^2 = 1/(x-1) + 1/(x-1)^2.
-        let anti = integrate_rational(&[r(0), r(1)], &[r(1), r(-2), r(1)], "x").unwrap();
+        let result = integrate_rational_certified(&[r(0), r(1)], &[r(1), r(-2), r(1)], "x").unwrap();
+        result.certificate.verify().unwrap();
+        let anti = result.antiderivative;
         let text = anti.to_string();
-        assert!(text.contains("ln") && text.contains("x - 1"), "{text}");
-        assert!(text.contains("^1") || text.contains("x - 1"), "{text}");
+        assert!(text.contains("ln"), "{text}");
+        assert!(text.contains("^1"), "repeated pole term missing: {text}");
     }
 
     #[test]
@@ -540,15 +824,89 @@ mod tests {
     }
 
     #[test]
+    fn certified_integral_can_be_rechecked_and_detects_tampering() {
+        let result = integrate_expr_certified(&ex("(x+1)/(x-1)^2"), "x").unwrap();
+        result.certificate.verify().unwrap();
+
+        let mut changed = result.certificate;
+        changed.antiderivative = Expr::num(0);
+        assert!(changed.verify().is_err(), "被篡改的原函数必须无法通过导数复核");
+    }
+
+    #[test]
+    fn certified_integrator_rejects_transcendental_extension() {
+        assert!(integrate_expr_certified(&ex("sin(x)"), "x").is_err());
+        assert!(integrate_expr_certified(&ex("exp(x)"), "x").is_err());
+    }
+
+    #[test]
+    fn candidate_cannot_introduce_an_extra_pole() {
+        // The derivative identity simplifies to 1, but the candidate is
+        // undefined at x=1 while the integrand is defined everywhere.
+        let candidate = ex("x + 0/(x-1)");
+        let error = verify_candidate(&ex("1"), &candidate, "x").unwrap_err();
+        assert!(error.contains("定义域条件") || error.contains("额外极点"), "{error}");
+    }
+
+    #[test]
+    fn candidate_cannot_introduce_an_extra_log_domain() {
+        // ln(x)-ln(x) cancels algebraically, but the candidate still requires
+        // x>0 and cannot serve as a primitive over the full real line.
+        let candidate = ex("x + ln(x) - ln(x)");
+        let error = verify_candidate(&ex("1"), &candidate, "x").unwrap_err();
+        assert!(error.contains("定义域条件") || error.contains("额外极点"), "{error}");
+    }
+
+    #[test]
     fn integrates_quadratic_reciprocal() {
         let anti = integrate_rational(&[r(1)], &[r(1), r(0), r(1)], "x").unwrap();
         assert!(anti.to_string().contains("atan"));
     }
 
     #[test]
+    fn integrates_mixed_linear_and_quadratic_factors() {
+        for input in [
+            "1/((x-1)*(x^2+1))",
+            "(x+2)/((x-1)^2*(x^2+1))",
+        ] {
+            let result = integrate_expr_certified(&ex(input), "x").unwrap_or_else(|e| panic!("{input}: {e}"));
+            result.certificate.verify().unwrap();
+            assert!(result.antiderivative.to_string().contains("atan"));
+        }
+    }
+
+    #[test]
+    fn integrates_repeated_quadratic_factors() {
+        for input in [
+            "1/(x^2+1)^2",
+            "x/(x^2+1)^3",
+            "(x+1)/(x^2+1)^3",
+            "1/((x-2)*(x^2+1)^2)",
+            "1/(4*x^2+4*x+5)^2",
+        ] {
+            let result = integrate_expr_certified(&ex(input), "x").unwrap_or_else(|e| panic!("{input}: {e}"));
+            result.certificate.verify().unwrap();
+        }
+    }
+
+    #[test]
+    fn factors_and_integrates_biquadratic_quartics() {
+        for input in [
+            "1/(x^4+5*x^2+4)",
+            "x/(x^4+5*x^2+4)",
+            "1/(x^4+5*x^2+4)^2",
+        ] {
+            let result = integrate_expr_certified(&ex(input), "x").unwrap_or_else(|e| panic!("{input}: {e}"));
+            result.certificate.verify().unwrap();
+        }
+    }
+
+    #[test]
     fn rejects_incomplete_or_unsupported_factorization() {
-        let error = integrate_rational(&[r(1)], &[r(1), r(0), r(0), r(1)], "x").unwrap_err();
-        assert!(error.contains("分解") || error.contains("二次"), "{error}");
+        let error = integrate_expr(&ex("1/(x^4+x+1)"), "x").unwrap_err();
+        assert!(error.contains("分解") || error.contains("因子"), "{error}");
+        let error = integrate_expr(&ex("1/(x^4+3*x^2+1)"), "x").unwrap_err();
+        assert!(error.contains("分解") || error.contains("因子"), "{error}");
     }
 
     #[test]

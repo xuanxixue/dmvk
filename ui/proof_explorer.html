@@ -52,6 +52,30 @@ button.ghost{background:var(--panel2);border:1px solid var(--line)}
 .controls button{margin-top:0;padding:7px 14px;font-size:12px}
 .progress{color:var(--sub);font-size:13px}
 .chain{font-family:Consolas,monospace;font-size:11px;color:var(--sub);background:var(--bg);padding:10px;border-radius:6px;margin-top:10px;word-break:break-all}
+.viz-grid{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(260px,1fr);gap:14px}
+.viz-panel{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:12px;min-width:0}
+.viz-title{font-size:12px;color:var(--sub);margin-bottom:8px}
+.graph-scroll{overflow-x:auto;overflow-y:hidden;background:var(--bg);border-radius:6px;padding:6px}
+.dep-svg{display:block;min-width:100%;height:auto}
+.dep-edge{stroke:var(--line);stroke-width:1.5;opacity:.9}
+.dep-node{cursor:pointer}
+.dep-node rect{fill:var(--panel);stroke:var(--line);stroke-width:1.5}
+.dep-node text{fill:var(--txt);font-size:11px;font-family:Consolas,monospace;pointer-events:none}
+.dep-node .dep-op{fill:var(--sub);font-family:inherit;font-size:10px}
+.dep-node.calc rect{stroke:var(--calc)}
+.dep-node.proof rect{stroke:var(--proof)}
+.dep-node.active rect{stroke:var(--ok);stroke-width:2.5;filter:drop-shadow(0 0 4px rgba(63,185,80,.35))}
+.ast-tree{font-family:Consolas,monospace;font-size:11px;line-height:1.45;max-height:270px;overflow:auto}
+.ast-block{margin-bottom:12px}.ast-caption{font-size:11px;color:var(--sub);margin-bottom:5px}
+.ast-tree ul{list-style:none;margin:0;padding-left:16px;border-left:1px solid var(--line)}
+.ast-tree>ul{padding-left:0;border-left:0}
+.ast-tree li{position:relative;padding:2px 0 2px 10px;color:var(--txt)}
+.ast-tree li::before{content:'';position:absolute;left:-1px;top:11px;width:7px;border-top:1px solid var(--line)}
+.ast-tree>ul>li{padding-left:0}.ast-tree>ul>li::before{display:none}
+.ast-label{color:var(--acc)}
+.viz-fallback{white-space:pre-wrap;word-break:break-word;color:var(--sub);background:var(--bg);padding:8px;border-radius:6px}
+.viz-note{font-size:11px;color:var(--sub);margin-top:9px}
+@media(max-width:760px){.viz-grid{grid-template-columns:1fr}}
 </style>
 </head>
 <body>
@@ -85,6 +109,15 @@ button.ghost{background:var(--panel2);border:1px solid var(--line)}
     <div class="chain" id="chainView"></div>
   </div>
   <div class="card">
+    <h2>Proof Visualization</h2>
+    <div class="sub" style="margin:0 0 10px">依赖图按 <code>parent_steps</code> 绘制；表达式树只解析常见算术语法，无法解析的轨迹文本会原样显示。</div>
+    <div class="viz-grid">
+      <div class="viz-panel"><div class="viz-title">步骤依赖关系（点击节点切换步骤）</div><div class="graph-scroll"><svg id="depGraph" class="dep-svg" role="img" aria-label="证明步骤依赖图"></svg></div></div>
+      <div class="viz-panel"><div class="viz-title" id="astTitle">当前步骤的表达式结构</div><div id="astView" class="ast-tree"></div></div>
+    </div>
+    <div class="viz-note">这是轨迹依赖与表达式结构的只读视图，不会重新证明数学变换，也不会改变 Verdict。</div>
+  </div>
+  <div class="card">
     <h2>推导轨迹（逐步）</h2>
     <div class="controls">
       <button id="prevBtn">← 上一步</button>
@@ -111,6 +144,76 @@ async function sha256hex(s){
 function stepPayload(st){
   return [st.step_id,st.kind,st.operation,st.input_ast,st.output_ast,st.rule_id,
     (st.conditions||[]).join(','),st.certificate,(st.parent_steps||[]).join(','),st.prev_hash].join('|');
+}
+
+// 轻量表达式解析器：用于展示轨迹中的常见算术结构；不参与任何判定。
+function parseTraceExpr(text){
+  const src=String(text||'');
+  const tokens=[]; let i=0;
+  while(i<src.length){
+    if(/\s/.test(src[i])){i++;continue;}
+    const rest=src.slice(i);
+    const num=rest.match(/^(?:\d+(?:\.\d*)?|\.\d+)/);
+    if(num){tokens.push({k:'num',v:num[0]});i+=num[0].length;continue;}
+    const id=rest.match(/^[A-Za-z_][A-Za-z0-9_]*/);
+    if(id){tokens.push({k:'atom',v:id[0]});i+=id[0].length;continue;}
+    if('+-*/^(),='.includes(src[i])){tokens.push({k:src[i],v:src[i]});i++;continue;}
+    return null;
+  }
+  let p=0;
+  const node=(label,children=[])=>({label,children});
+  function primary(){
+    const t=tokens[p++];
+    if(!t)return null;
+    if(t.k==='('){const e=equality();if(!tokens[p]||tokens[p].k!==')')return null;p++;return e;}
+    if(t.k!=='atom'&&t.k!=='num')return null;
+    if(t.k==='atom'&&tokens[p]&&tokens[p].k==='('){
+      p++; const args=[];
+      if(!tokens[p]||tokens[p].k!==')'){
+        while(true){const a=equality();if(!a)return null;args.push(a);if(tokens[p]&&tokens[p].k===','){p++;continue;}break;}
+      }
+      if(!tokens[p]||tokens[p].k!==')')return null;p++;
+      return node(t.v,args);
+    }
+    return node(t.v);
+  }
+  function unary(){if(tokens[p]&&(tokens[p].k==='+'||tokens[p].k==='-')){const op=tokens[p++].k;const a=unary();return a?node(op,[a]):null;}return power();}
+  function power(){let a=primary();if(!a)return null;if(tokens[p]&&tokens[p].k==='^'){p++;const b=unary();if(!b)return null;a=node('^',[a,b]);}return a;}
+  function product(){let a=unary();if(!a)return null;while(tokens[p]){let op;if(tokens[p].k==='*'||tokens[p].k==='/')op=tokens[p++].k;else if(tokens[p].k==='atom'||tokens[p].k==='num'||tokens[p].k==='(')op='*';else break;const b=unary();if(!b)return null;a=node(op,[a,b]);}return a;}
+  function sum(){let a=product();if(!a)return null;while(tokens[p]&&(tokens[p].k==='+'||tokens[p].k==='-')){const op=tokens[p++].k,b=product();if(!b)return null;a=node(op,[a,b]);}return a;}
+  function equality(){let a=sum();if(!a)return null;while(tokens[p]&&tokens[p].k==='='){p++;const b=sum();if(!b)return null;a=node('=',[a,b]);}return a;}
+  const root=equality();
+  return root&&p===tokens.length?root:null;
+}
+function traceAstHtml(tree,raw){
+  if(!tree)return '<div class="viz-fallback">'+esc(raw)+'</div>';
+  function walk(n){
+    const kids=n.children&&n.children.length?'<ul>'+n.children.map(walk).join('')+'</ul>':'';
+    return '<li><span class="ast-label">'+esc(n.label)+'</span>'+kids+'</li>';
+  }
+  return '<ul>'+walk(tree)+'</ul>';
+}
+function renderTraceAst(st){
+  const box=document.getElementById('astView'); if(!box||!st)return;
+  document.getElementById('astTitle').textContent='当前步骤的表达式结构 · STEP '+String(st.step_id).padStart(2,'0');
+  box.innerHTML='<div class="ast-block"><div class="ast-caption">输入</div>'+traceAstHtml(parseTraceExpr(st.input_ast),st.input_ast)+'</div>'+
+    '<div class="ast-block"><div class="ast-caption">输出</div>'+traceAstHtml(parseTraceExpr(st.output_ast),st.output_ast)+'</div>';
+}
+function renderDependencyGraph(st,current,onSelect){
+  const svg=document.getElementById('depGraph'); if(!svg)return;
+  if(!st.length){svg.innerHTML='';return;}
+  const layers=[]; const rank=[];
+  st.forEach((s,i)=>{const parents=s.parent_steps||[];const r=parents.length?Math.max(...parents.map(p=>rank[p]+1)):0;rank[i]=r;(layers[r]||(layers[r]=[])).push(i);});
+  const colW=180,rowH=72,padX=34,padY=24,nodeW=136,nodeH=44;
+  const maxRows=Math.max(...layers.map(x=>x.length));
+  const width=Math.max(760,padX*2+Math.max(1,layers.length)*colW);
+  const height=Math.max(170,padY*2+maxRows*rowH);
+  const pos={}; layers.forEach((layer,c)=>layer.forEach((idx,r)=>{pos[idx]={x:padX+c*colW,y:padY+r*rowH};}));
+  let html='<defs><marker id="depArrow" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto"><path d="M0,0 L0,6 L7,3 z" fill="#8b949e"/></marker></defs>';
+  st.forEach((s,i)=>(s.parent_steps||[]).forEach(p=>{const a=pos[p],b=pos[i];html+='<line class="dep-edge" x1="'+(a.x+nodeW)+'" y1="'+(a.y+nodeH/2)+'" x2="'+b.x+'" y2="'+(b.y+nodeH/2)+'" marker-end="url(#depArrow)"/>'; }));
+  st.forEach((s,i)=>{const p=pos[i],kind=s.kind==='proof'?'proof':'calc',active=i===current?' active':'';const op=String(s.operation||'').slice(0,19);html+='<g class="dep-node '+kind+active+'" data-step="'+i+'"><rect x="'+p.x+'" y="'+p.y+'" width="'+nodeW+'" height="'+nodeH+'" rx="8"/><text x="'+(p.x+9)+'" y="'+(p.y+17)+'">STEP '+String(i).padStart(2,'0')+'</text><text class="dep-op" x="'+(p.x+9)+'" y="'+(p.y+34)+'">'+esc(op)+'</text></g>';});
+  svg.setAttribute('viewBox','0 0 '+width+' '+height);svg.setAttribute('width',String(width));svg.setAttribute('height',String(height));svg.innerHTML=html;
+  svg.querySelectorAll('.dep-node').forEach(n=>n.addEventListener('click',()=>onSelect(Number(n.dataset.step))));
 }
 
 async function load(){
@@ -157,9 +260,10 @@ async function render(){
   // meta
   document.getElementById('meta').innerHTML=
     '<span>命题：<b>'+esc(trace.claim)+'</b></span>'+
-    '<span>记录判定：<b>'+esc(trace.verdict)+'</b>（未由轨迹链认证）</span>'+
+    '<span>记录判定：<b>'+(trace.verdict?esc(trace.verdict):'计算轨迹，无命题裁决')+'</b>（未由轨迹链认证）</span>'+
     '<span>步数：<b>'+st.length+'</b></span>'+
-    '<span>完整性：<span class="badge '+(chainOk?'ok':'err')+'">'+(chainOk?'✓ 结构与哈希链一致':'✗ 链头、结构或哈希链不一致')+'</span></span>';
+    '<span>完整性：<span class="badge '+(chainOk?'ok':'err')+'">'+(chainOk?'✓ 结构与哈希链一致':'✗ 链头、结构或哈希链不一致')+'</span></span>'+
+    '<span>数学重放：<b>未提供</b>（导入的 JSON 未携带重放结果；此页面只校验结构与哈希）</span>';
   // chain view
   document.getElementById('chainView').innerHTML='链头 '+esc(trace.genesis)+' → '+st.map(s=>esc(s.hash.slice(0,12))).join(' → ');
   document.getElementById('resultArea').style.display='block';
@@ -184,6 +288,8 @@ async function render(){
     '</div>';
   }).join('');
   document.getElementById('progress').textContent=(cur+1)+' / '+st.length;
+  renderDependencyGraph(st,cur,i=>{cur=i;showAll=false;render();});
+  renderTraceAst(st[cur]);
 }
 
 document.getElementById('loadBtn').onclick=load;

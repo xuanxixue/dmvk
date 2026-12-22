@@ -63,6 +63,11 @@ fn norm_key(e: &Expr, negate_ok: bool) -> String {
 ///
 /// 例如 `sqrt(2)` 要求的 `2 >= 0` 恒成立，不应让 `sqrt(2)^2 = 2` 降级为 CONDITIONAL。
 fn nz(e: &Expr) -> Option<Cond> {
+    if let Expr::Call(name, args) = e {
+        if name == "abs" && args.len() == 1 {
+            return nz(&args[0]);
+        }
+    }
     if let Some(q) = const_q(e) {
         if !q.is_zero() {
             return None; // 非零常数：恒真
@@ -166,7 +171,16 @@ fn collect(e: &Expr, out: &mut BTreeSet<Cond>) {
             }
             match (name.as_str(), args.len()) {
                 ("ln", 1) | ("log10", 1) => {
-                    put(out, pos(&args[0]));
+                    if let Expr::Call(inner, values) = &args[0] {
+                        if inner == "abs" && values.len() == 1 {
+                            // |u| > 0 is exactly u != 0, on both real components.
+                            put(out, nz(&values[0]));
+                        } else {
+                            put(out, pos(&args[0]));
+                        }
+                    } else {
+                        put(out, pos(&args[0]));
+                    }
                 }
                 ("log", 1) => {
                     put(out, pos(&args[0]));
@@ -247,6 +261,12 @@ mod tests {
     fn dom(s: &str) -> BTreeSet<Cond> {
         let p = parse(&format!("{} = 0", s)).unwrap();
         domain_of(&p.claim.lhs)
+    }
+
+    #[test]
+    fn log_absolute_value_requires_only_nonzero_argument() {
+        assert_eq!(dom("ln(abs(3*x+1))"), dom("1/(3*x+1)"));
+        assert_ne!(dom("ln(3*x+1)"), dom("ln(abs(3*x+1))"));
     }
 
     fn has(c: &BTreeSet<Cond>, kind: &str) -> bool {

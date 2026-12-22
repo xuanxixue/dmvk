@@ -134,7 +134,7 @@ fn tools() -> Vec<Json> {
         json::obj(vec![
             ("name", json::s("dmvk_derive")),
             ("description", json::s(
-                "符号微分：偏导、高阶导、梯度、Hessian、Taylor 展开。                 导数结果仍是 Math IR，可再用 dmvk_verify 独立验证。"
+                "符号微分：偏导、高阶导、梯度、Hessian、Taylor 展开。                 一阶多项式导数会附带可重放计算轨迹；导数结果仍是 Math IR，可再用 dmvk_verify 独立验证。"
             )),
             ("inputSchema", json::obj(vec![
                 ("type", json::s("object")),
@@ -165,7 +165,7 @@ fn tools() -> Vec<Json> {
         json::obj(vec![
             ("name", json::s("dmvk_solve")),
             ("description", json::s(
-                "方程与分析：多项式有理根、极限（洛必达）、符号积分、有限求和。                 积分结果可用 dmvk_derive 求导后交叉验证。"
+                "方程与分析：多项式有理根、极限（洛必达）、符号积分、有限求和。积分返回导数精确复核的可复核证书；不支持时明确返回 UNKNOWN，积分实现不是通用 Risch 算法。"
             )),
             ("inputSchema", json::obj(vec![
                 ("type", json::s("object")),
@@ -522,12 +522,21 @@ fn call_tool(name: &str, args: Option<&Json>) -> Result<Json, (i32, String)> {
                 .map_err(|e| (-32000, e))?;
             let d = crate::calculus::diff_n(&parsed.claim.lhs, &var, order)
                 .map_err(|e| (-32000, e))?;
-            structured = json::obj(vec![
+            let mut fields = vec![
                 ("variable", json::s(&var)),
                 ("order", json::s(&order.to_string())),
                 ("derivative", json::s(&d.expr.to_string())),
                 ("conditions", Json::Arr(d.conditions.iter().map(|x| json::s(x)).collect())),
-            ]);
+            ];
+            if order == 1 {
+                if let Ok(trace) = crate::algebra_trace::trace_polynomial_derivative(&input, &var) {
+                    let (replayed, report) = trace.verified_replay();
+                    fields.push(("math_replay_ok", json::b(replayed)));
+                    fields.push(("math_replay_report", Json::Arr(report.iter().map(|line| json::s(line)).collect())));
+                    fields.push(("trace", json::parse(&trace.to_json()).unwrap_or(Json::Null)));
+                }
+            }
+            structured = json::obj(fields);
             text = format!("∂^{}({})/∂{}^{} = {}", order, input, var, order, d.expr);
         }
 
@@ -613,12 +622,18 @@ fn call_tool(name: &str, args: Option<&Json>) -> Result<Json, (i32, String)> {
                         ]),
                     }
                 }
-                "integrate" => match crate::analysis::integrate(&e, &var) {
-                    Some(v) => json::obj(vec![
-                        ("integral", json::s(&v.to_string())),
-                        ("note", json::s("用 dmvk_derive 求导可独立复核")),
+                "integrate" => match crate::analysis::integrate_certified(&e, &var) {
+                    Ok(result) => json::obj(vec![
+                        ("integral", json::s(&result.antiderivative.to_string())),
+                        ("verified", json::b(true)),
+                        ("certificate", json::parse(&result.certificate.to_json()).unwrap_or(Json::Null)),
+                        ("scope", json::s("基本积分规则与受限单变量有理函数；不是通用 Risch 算法")),
                     ]),
-                    None => json::obj(vec![("integral", json::s("UNKNOWN"))]),
+                    Err(_) => json::obj(vec![
+                        ("integral", json::s("UNKNOWN")),
+                        ("verified", json::b(false)),
+                        ("note", json::s("当前支持范围内未能生成并复核原函数")),
+                    ]),
                 },
                 "sum" => {
                     let from = args.and_then(|a| a.string("from"))
@@ -832,6 +847,11 @@ fn ledger_json(n: usize) -> Json {
 }
 
 fn capabilities_json() -> Json {
+    let mathlib_limit = if crate::lean::mathlib_available() {
+        "Mathlib 可用：import Mathlib 探测通过；ring/norm_num/field_simp 仅用于当前 Lean 翻译器可表达的命题"
+    } else {
+        "Mathlib 不可用：未配置可加载构建或 import Mathlib 探测失败；不会启用 Mathlib 策略，非线性命题不冒充 PROVEN"
+    };
     json::obj(vec![
         ("name", json::s("DMVK")),
         ("version", json::s(VERSION)),
@@ -854,14 +874,14 @@ fn capabilities_json() -> Json {
             json::s("严格区间算术（exp/ln/sin/cos 的 Taylor 包络，不依赖 libm）"),
             json::s("反例搜索（精确有理求值优先，区间兜底）"),
             json::s("自适应反例搜索（至多 4 个变量，有限预算内区间分支细化后精确复核候选）"),
-            json::s("有限范围 SOS 非负性证书（一元二次及部分四次多项式，精确 Gram 复核）"),
+            json::s("有限范围 SOS 非负性证书（多元二次、二元齐次四次构造及精确 Gram 复核）"),
             json::s("单变量有理函数积分子集（候选原函数求导并精确复核；不是通用 Risch 算法）"),
             json::s("SHA-256 哈希链只追加审计"),
-            json::s("Lean 4 核心库独立复核"),
+            json::s("Lean 4 内核独立复核；Mathlib tactics 仅在运行时导入探测通过时启用"),
         ])),
         ("limits", Json::Arr(vec![
-            json::s("Mathlib 源码已下载但尚未构建；没有 .lake/packages 与 .olean 产物，ring/norm_num/field_simp 不可用，非线性恒等式无法由 Lean/Mathlib 复核"),
-            json::s("SOS 构造最高到一元四次式且只覆盖部分可构造情形；失败不表示非非负，严格正性也不能仅由非严格 SOS 推出"),
+            json::s(mathlib_limit),
+            json::s("SOS 自动构造覆盖受限；二元齐次四次式采用有界精确搜索，未命中不表示非非负，严格正性也不能仅由非严格 SOS 推出"),
             json::s("反例搜索有变量数与预算上限；搜索不到反例仍为 UNKNOWN"),
             json::s("有理函数积分只覆盖已支持的单变量分母分解与二次情形；不是通用 Risch 算法"),
             json::s("asin/acos/atan 等反三角函数降为独立符号，非平凡性质返回 UNKNOWN"),
@@ -1005,6 +1025,18 @@ mod tests {
     }
 
     #[test]
+    fn first_order_polynomial_derivative_returns_replayable_trace() {
+        let response = call("dmvk_derive", r#"{"input":"x^3+2*x*y","var":"x","order":"1"}"#);
+        let structured = response.get("structuredContent").unwrap();
+        assert_eq!(structured.get("math_replay_ok"), Some(&Json::Bool(true)));
+        assert_eq!(structured.string("derivative").as_deref(), Some("3*x^2 + 2*y"));
+        assert!(structured.get("trace").unwrap().get("steps").unwrap().as_array().unwrap().len() == 2);
+
+        let higher_order = call("dmvk_derive", r#"{"input":"x^3","var":"x","order":"2"}"#);
+        assert!(higher_order.get("structuredContent").unwrap().get("trace").is_none());
+    }
+
+    #[test]
     fn matrix_tool() {
         let r = call("dmvk_matrix", r#"{"op":"det","a":"1,2;3,4"}"#);
         assert_eq!(r.get("structuredContent").unwrap().string("det").unwrap(), "-2");
@@ -1015,6 +1047,15 @@ mod tests {
         let r = call("dmvk_solve", r#"{"op":"roots","input":"x^2-5*x+6","var":"x"}"#);
         let roots = r.get("structuredContent").unwrap().get("roots").unwrap().as_array().unwrap();
         assert_eq!(roots.len(), 2);
+    }
+
+    #[test]
+    fn solve_integrate_returns_recheckable_certificate() {
+        let r = call("dmvk_solve", r#"{"op":"integrate","input":"1/(x^2+1)^2","var":"x"}"#);
+        let structured = r.get("structuredContent").unwrap();
+        assert_eq!(structured.get("verified"), Some(&Json::Bool(true)));
+        let cert = structured.get("certificate").unwrap().dump();
+        crate::risch::IntegrationCertificate::from_json(&cert).unwrap().verify().unwrap();
     }
 
     #[test]

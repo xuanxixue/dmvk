@@ -139,6 +139,10 @@ pub fn polynomial_coeffs(e: &Expr, var: &str) -> Result<Vec<Rational>, String> {
     if !rf.den.is_constant() {
         return Err("不是多项式（含变量分母）".into());
     }
+    let denominator = rf.den.as_constant().ok_or("多项式分母不是常数")?;
+    if denominator.is_zero() {
+        return Err("多项式分母恒为零".into());
+    }
     let mut vid = None;
     for (i, k) in lw.vt.kinds.iter().enumerate() {
         if let crate::poly::VarKind::Free(n) = k {
@@ -165,7 +169,7 @@ pub fn polynomial_coeffs(e: &Expr, var: &str) -> Result<Vec<Rational>, String> {
                 return Err("含其他自由变量".into());
             }
         }
-        coeffs[m.vars[vid] as usize] = &coeffs[m.vars[vid] as usize] + c;
+        coeffs[m.vars[vid] as usize] = &coeffs[m.vars[vid] as usize] + &(c / &denominator);
     }
     Ok(coeffs)
 }
@@ -242,13 +246,51 @@ fn integrate_basic(e: &Expr, var: &str) -> Option<Expr> {
         }
         Expr::Call(f, args) if args.len() == 1 => {
             let a = &args[0];
-            if *a != Expr::Sym(var.to_string()) {
-                return None; // 不做换元
+            let affine_arg = if f == "ln" {
+                match a {
+                    Expr::Call(name, inner) if name == "abs" && inner.len() == 1 => &inner[0],
+                    _ => a,
+                }
+            } else {
+                a
+            };
+            // Integrate elementary functions of an affine argument u = k*x+b.
+            // The derivative checker still validates the returned candidate, so
+            // this remains a finite exact rule rather than an unverified rewrite.
+            let (_offset, slope) = affine_coeffs(affine_arg, var)?;
+            if slope.is_zero() {
+                return None;
             }
+            let inv_slope = slope.recip().ok()?;
             match f.as_str() {
-                "sin" => Some(Expr::neg(Expr::call("cos", vec![Expr::sym(var)]))),
-                "cos" => Some(Expr::call("sin", vec![Expr::sym(var)])),
-                "exp" => Some(Expr::call("exp", vec![Expr::sym(var)])),
+                "sin" => Some(Expr::mul(
+                    Expr::Num(inv_slope),
+                    Expr::neg(Expr::call("cos", vec![a.clone()])),
+                )),
+                "cos" => Some(Expr::mul(
+                    Expr::Num(inv_slope),
+                    Expr::call("sin", vec![a.clone()]),
+                )),
+                "exp" => Some(Expr::mul(
+                    Expr::Num(inv_slope),
+                    Expr::call("exp", vec![a.clone()]),
+                )),
+                "sinh" => Some(Expr::mul(
+                    Expr::Num(inv_slope),
+                    Expr::call("cosh", vec![a.clone()]),
+                )),
+                "cosh" => Some(Expr::mul(
+                    Expr::Num(inv_slope),
+                    Expr::call("sinh", vec![a.clone()]),
+                )),
+                "ln" => {
+                    let abs = Expr::call("abs", vec![affine_arg.clone()]);
+                    let primitive = Expr::sub(
+                        Expr::mul(affine_arg.clone(), Expr::call("ln", vec![abs])),
+                        affine_arg.clone(),
+                    );
+                    Some(Expr::mul(Expr::Num(inv_slope), primitive))
+                }
                 _ => None,
             }
         }
@@ -269,6 +311,20 @@ fn integrate_basic(e: &Expr, var: &str) -> Option<Expr> {
         }
         _ => None,
     }
+}
+
+/// Return the exact affine coefficients `(offset, slope)` for `offset + slope*var`.
+/// Expressions with another free variable, a variable denominator, or degree > 1
+/// are rejected so the integration rule cannot silently perform an invalid
+/// substitution.
+fn affine_coeffs(e: &Expr, var: &str) -> Option<(Rational, Rational)> {
+    let coeffs = polynomial_coeffs(e, var).ok()?;
+    if coeffs.len() > 2 {
+        return None;
+    }
+    let offset = coeffs.first().cloned().unwrap_or_else(Rational::zero);
+    let slope = coeffs.get(1).cloned().unwrap_or_else(Rational::zero);
+    Some((offset, slope))
 }
 
 /// 有限求和：Σ_{var=from}^{to} expr（区间必须有限且不太大）
@@ -311,6 +367,26 @@ pub fn verify_integral(original: &Expr, var: &str) -> Result<bool, String> {
     Ok(crate::risch::verify_candidate(original, &anti, var).is_ok())
 }
 
+/// Return a supported antiderivative with a portable, exactly re-checkable
+/// derivative certificate. This covers the basic integration rules and the
+/// bounded rational-function subset; it is not a general Risch procedure.
+pub fn integrate_certified(e: &Expr, var: &str) -> Result<crate::risch::CertifiedIntegral, String> {
+    if var.is_empty() || var.len() > 128
+        || !var.chars().next().map(|c| c.is_ascii_alphabetic() || c == '_').unwrap_or(false)
+        || !var.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err("积分变量名不是受支持的标识符".into());
+    }
+    let antiderivative = integrate(e, var).ok_or("积分不在支持范围")?;
+    let certificate = crate::risch::IntegrationCertificate {
+        integrand: e.clone(),
+        antiderivative: antiderivative.clone(),
+        variable: var.to_string(),
+    };
+    certificate.verify()?;
+    Ok(crate::risch::CertifiedIntegral { antiderivative, certificate })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,6 +426,12 @@ mod tests {
     }
 
     #[test]
+    fn polynomial_coeffs_preserve_constant_denominator() {
+        let c = polynomial_coeffs(&ex("(2*x+1)/3"), "x").unwrap();
+        assert_eq!(c, vec![Rational::from_dec_str("1/3").unwrap(), Rational::from_dec_str("2/3").unwrap()]);
+    }
+
+    #[test]
     fn solve_quadratic() {
         let roots = solve_polynomial(&ex("x^2 - 5*x + 6"), "x").unwrap();
         assert!(roots.contains(&r(2)));
@@ -381,6 +463,33 @@ mod tests {
         assert!(verify_integral(&ex("sin(x)"), "x").unwrap());
         assert!(verify_integral(&ex("cos(x)"), "x").unwrap());
         assert!(verify_integral(&ex("exp(x)"), "x").unwrap());
+    }
+
+    #[test]
+    fn integrate_affine_elementary_arguments() {
+        for input in ["sin(2*x+3)", "cos(3*x-1)", "exp(5*x+2)",
+            "sinh(2*x)", "cosh(4*x-7)", "sin(x/2+1/3)", "exp((2*x+1)/3)"] {
+            let result = verify_integral(&ex(input), "x");
+            match result {
+                Ok(true) => {}
+                other => panic!("{}: {:?}", input, other),
+            }
+        }
+    }
+
+    #[test]
+    fn affine_rule_rejects_nonlinear_argument() {
+        assert!(integrate(&ex("sin(x^2)"), "x").is_none());
+    }
+
+    #[test]
+    fn affine_log_primitive_respects_absolute_value_domain() {
+        let anti = integrate(&ex("ln(abs(3*x+1))"), "x").unwrap();
+        assert!(anti.to_string().contains("ln(abs(3*x + 1))"), "{}", anti);
+        // The candidate and its derivative are defined on precisely the same
+        // two components as the integrand: 3*x+1 != 0.
+        let certified = integrate_certified(&ex("ln(abs(3*x+1))"), "x").unwrap();
+        certified.certificate.verify().unwrap();
     }
 
     #[test]

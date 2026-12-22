@@ -313,6 +313,92 @@ fn cmd_latex(input: &str, use_lean: bool) -> i32 {
     0
 }
 
+fn parse_expr_input(input: &str) -> Result<dmvk::ast::Expr, String> {
+    dmvk::parser::parse(&format!("{} = 0", input))
+        .map(|parsed| parsed.claim.lhs)
+        .map_err(|e| format!("表达式解析失败：{}", e))
+}
+
+fn cmd_integrate(input: &str, var: &str) -> i32 {
+    let expr = match parse_expr_input(input) {
+        Ok(e) => e,
+        Err(e) => { eprintln!("{}", e); return 1; }
+    };
+    match dmvk::analysis::integrate_certified(&expr, var) {
+        Ok(result) => {
+            println!("原式: {}", input);
+            println!("变量: {}", var);
+            println!("原函数: {}", result.antiderivative);
+            println!("证书: {}", result.certificate.to_json());
+            println!("复核: PASS（导数与原式精确等价）");
+            0
+        }
+        Err(e) => { eprintln!("积分未获支持或复核失败：{}", e); 1 }
+    }
+}
+
+fn cmd_integrate_check(path: &str) -> i32 {
+    let text = match std::fs::read_to_string(path) {
+        Ok(v) => v, Err(e) => { eprintln!("读取证书失败：{}", e); return 1; }
+    };
+    match dmvk::risch::IntegrationCertificate::from_json(&text).and_then(|c| c.verify()) {
+        Ok(()) => { println!("积分证书复核通过"); 0 }
+        Err(e) => { eprintln!("积分证书无效：{}", e); 1 }
+    }
+}
+
+fn cmd_sos(input: &str) -> i32 {
+    let parsed = match dmvk::parser::parse(input) {
+        Ok(v) => v, Err(e) => { eprintln!("命题解析失败：{}", e); return 1; }
+    };
+    if !parsed.claim.constraints.is_empty() || !matches!(parsed.claim.rel, dmvk::ast::Rel::Ge | dmvk::ast::Rel::Le) {
+        eprintln!("SOS 命令只接受无约束的 >= 或 <= 命题"); return 1;
+    }
+    let lowered = match dmvk::normalize::lower_claim(&parsed.claim.lhs, &parsed.claim.rhs) {
+        Ok(v) => v, Err(e) => { eprintln!("不能下降到多项式：{}", e); return 1; }
+    };
+    if !lowered.rules.is_empty() || !lowered.opaque_notes.is_empty()
+        || !lowered.lhs.den.as_constant().map(|q| q == dmvk::rational::Rational::one()).unwrap_or(false)
+        || !lowered.rhs.den.as_constant().map(|q| q == dmvk::rational::Rational::one()).unwrap_or(false)
+    { eprintln!("SOS 只接受普通多项式，不接受有理交叉相乘或不透明函数"); return 1; }
+    let diff = match lowered.lhs.num.sub(&lowered.rhs.num) { Ok(v) => v, Err(e) => { eprintln!("多项式减法失败：{}", e); return 1; } };
+    let target = if parsed.claim.rel == dmvk::ast::Rel::Ge { diff } else { diff.scale(&dmvk::rational::Rational::from_i64(-1)) };
+    match dmvk::sos::prove_nonneg(&target, &lowered.vt) {
+        Ok(cert) => {
+            println!("状态: CERTIFIED");
+            println!("说明: {}", cert.description);
+            println!("证书: {}", dmvk::sos::gram_certificate_to_json(&cert));
+            0
+        }
+        Err(e) => { eprintln!("未找到精确 SOS 证书：{}", e); 1 }
+    }
+}
+
+fn cmd_sos_check(input: &str, path: &str) -> i32 {
+    let text = match std::fs::read_to_string(path) {
+        Ok(v) => v, Err(e) => { eprintln!("读取 Gram 证书失败：{}", e); return 1; }
+    };
+    let parsed = match dmvk::parser::parse(input) {
+        Ok(v) => v, Err(e) => { eprintln!("命题解析失败：{}", e); return 1; }
+    };
+    if !parsed.claim.constraints.is_empty() || !matches!(parsed.claim.rel, dmvk::ast::Rel::Ge | dmvk::ast::Rel::Le) {
+        eprintln!("SOS 证书只接受无约束的 >= 或 <= 命题"); return 1;
+    }
+    let lowered = match dmvk::normalize::lower_claim(&parsed.claim.lhs, &parsed.claim.rhs) {
+        Ok(v) => v, Err(e) => { eprintln!("不能下降到多项式：{}", e); return 1; }
+    };
+    if !lowered.rules.is_empty() || !lowered.opaque_notes.is_empty()
+        || !lowered.lhs.den.as_constant().map(|q| q == dmvk::rational::Rational::one()).unwrap_or(false)
+        || !lowered.rhs.den.as_constant().map(|q| q == dmvk::rational::Rational::one()).unwrap_or(false)
+    { eprintln!("SOS 只接受普通多项式，不接受有理交叉相乘或不透明函数"); return 1; }
+    let diff = match lowered.lhs.num.sub(&lowered.rhs.num) { Ok(v) => v, Err(e) => { eprintln!("多项式减法失败：{}", e); return 1; } };
+    let target = if parsed.claim.rel == dmvk::ast::Rel::Ge { diff } else { diff.scale(&dmvk::rational::Rational::from_i64(-1)) };
+    match dmvk::sos::verify_gram_json(&target, &lowered.vt, &text) {
+        Ok(cert) => { println!("Gram 证书复核通过，基大小 {}", cert.basis.len()); 0 }
+        Err(e) => { eprintln!("Gram 证书无效：{}", e); 1 }
+    }
+}
+
 fn cmd_spec() {
     let c = dmvk::mcp::capabilities_public();
     println!("{}", c);
@@ -365,65 +451,51 @@ fn cmd_ledger(verify_only: bool) -> i32 {
 }
 
 /// 生成数学命题的推导轨迹（内核真实运算产生）
-fn cmd_trace(input: &str, use_lean: bool) {
-    let parsed = match dmvk::parser::parse(input) {
-        Ok(p) => p,
+fn cmd_trace(input: &str, use_lean: bool) -> i32 {
+    let trace = match dmvk::algebra_trace::trace_input(input, use_lean) {
+        Ok(trace) => trace,
         Err(e) => {
-            eprintln!("解析失败：{}", e);
-            return;
+            eprintln!("无法生成轨迹：{}", e);
+            return 2;
         }
     };
-    // 用内核下降为多项式，得到真实 Poly 对象
-    let lowered = match dmvk::normalize::lower_claim(&parsed.claim.lhs, &parsed.claim.rhs) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("无法生成代数轨迹（表达式不可代数化）：{}", e);
-            return;
-        }
-    };
-    // 用内核真实 Poly 构造轨迹
-    let trace = dmvk::algebra_trace::trace_polynomial_identity(
-        input,
-        &dmvk::normalize::canon(&parsed.claim.lhs),
-        &dmvk::normalize::canon(&parsed.claim.rhs),
-        &lowered.lhs.num,
-        &lowered.rhs.num,
-        &lowered.vt,
-    );
-    // 用内核判定填 verdict
-    let rep = kernel::verify(input, &Options { use_lean, max_points: 4000 });
-    let mut trace = trace;
-    trace.verdict = rep.verdict.name().to_string();
 
-    // 结构与哈希链完整性检查
+    // 分开报告结构完整性和数学规则重算，避免把哈希链检查当作证明。
     let (ok, report) = trace.replay_verify();
+    let (math_ok, math_report) = trace.verified_replay();
 
     println!("命题  : {}", input);
-    println!("记录判定: {}（此字段不由轨迹哈希链认证）", trace.verdict);
+    println!("记录判定: {}（此字段不由轨迹哈希链认证）", if trace.verdict.is_empty() { "计算轨迹，无命题裁决" } else { &trace.verdict });
     println!("轨迹  : {} 步（内核真实运算产生）", trace.steps.len());
     println!("完整性: {}", if ok { "✓ 结构与哈希链一致" } else { "✗ 检查失败" });
+    println!("数学重放: {}", if math_ok { "✓ 支持的多项式规则已重算" } else { "未通过或此轨迹类型尚不支持" });
     println!("\n--- 推导轨迹 ---");
     for line in &report {
         println!("  {}", line);
     }
+    println!("\n--- 数学重放 ---");
+    for line in &math_report {
+        println!("  {}", line);
+    }
     println!("\n--- JSON（可保存后用 dmvk replay 复核）---");
     println!("{}", trace.to_json());
+    if ok { 0 } else { 1 }
 }
 
 /// 独立复核一个推导轨迹 JSON 的结构和哈希链（不重算数学结论）
-fn cmd_replay(path: &str) {
+fn cmd_replay(path: &str) -> i32 {
     let text = match std::fs::read_to_string(path) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("读取失败：{}", e);
-            return;
+            return 2;
         }
     };
     let j = match dmvk::json::parse(&text) {
         Ok(j) => j,
         Err(e) => {
             eprintln!("JSON 解析失败：{}", e);
-            return;
+            return 2;
         }
     };
     let claim = j.string("claim").unwrap_or_default();
@@ -467,11 +539,17 @@ fn cmd_replay(path: &str) {
     let genesis = j.string("genesis").unwrap_or_default();
     let trace = dmvk::prooftrace::Trace { claim, steps, verdict, genesis };
     let (ok, report) = trace.replay_verify();
+    let (math_ok, math_report) = trace.verified_replay();
     println!("\n--- 结构与哈希链检查结果 ---");
     for line in &report {
         println!("  {}", line);
     }
     println!("\n结论: {}", if ok { "✓ 结构与哈希链一致（不等同于数学证明或来源认证）" } else { "✗ 结构或哈希链检查失败" });
+    println!("数学重放: {}", if math_ok { "✓ 支持的多项式规则已重算" } else { "✗ 未通过或此轨迹类型尚不支持" });
+    for line in &math_report {
+        println!("  {}", line);
+    }
+    if ok { 0 } else { 1 }
 }
 
 fn usage() {
@@ -488,7 +566,12 @@ fn usage() {
     println!("  dmvk check <证书.json>             独立复核证书（重跑比对判定与指纹）");
     println!("  dmvk latex \"<命题>\"               输出 LaTeX 格式证书");
     println!("  dmvk trace \"<命题>\"               生成内核操作轨迹和哈希链");
+    println!("  dmvk trace \"d/dx <多项式>\"        生成可独立重算的求导轨迹");
     println!("  dmvk replay <轨迹.json>            检查轨迹结构、命题链头与哈希链");
+    println!(r#"  dmvk integrate "<表达式>" [--var x]  生成并复核受限积分证书"#);
+    println!("  dmvk integrate-check <证书.json>   复核积分证书");
+    println!(r#"  dmvk sos "<命题>"                  生成精确 SOS Gram 证书"#);
+    println!(r#"  dmvk sos-check "<命题>" <证书.json> 复核外部 Gram 证书"#);
     println!("\n命题语法:");
     println!("  [var n : Int] <左式> <关系> <右式> [where <约束>, ...]");
     println!("  关系: = == != < <= > >=");
@@ -581,8 +664,7 @@ fn main() {
                 eprintln!("用法：dmvk trace \"<命题>\"");
                 2
             } else {
-                cmd_trace(input.trim(), use_lean);
-                0
+                cmd_trace(input.trim(), use_lean)
             }
         }
         "replay" => {
@@ -591,9 +673,26 @@ fn main() {
                 eprintln!("用法：dmvk replay <轨迹.json>");
                 2
             } else {
-                cmd_replay(path.trim());
-                0
+                cmd_replay(path.trim())
             }
+        }
+        "integrate" => {
+            let input = args.get(2).cloned().unwrap_or_default();
+            let var = args.iter().position(|a| a == "--var").and_then(|i| args.get(i + 1)).map(String::as_str).unwrap_or("x");
+            if input.trim().is_empty() { eprintln!(r#"用法：dmvk integrate "<表达式>" [--var x]"#); 2 } else { cmd_integrate(input.trim(), var) }
+        }
+        "integrate-check" => {
+            let path = args.get(2).cloned().unwrap_or_default();
+            if path.is_empty() { eprintln!("用法：dmvk integrate-check <证书.json>"); 2 } else { cmd_integrate_check(path.trim()) }
+        }
+        "sos" => {
+            let input = args.get(2).cloned().unwrap_or_default();
+            if input.trim().is_empty() { eprintln!(r#"用法：dmvk sos "<命题>""#); 2 } else { cmd_sos(input.trim()) }
+        }
+        "sos-check" => {
+            let input = args.get(2).cloned().unwrap_or_default();
+            let path = args.get(3).cloned().unwrap_or_default();
+            if input.trim().is_empty() || path.is_empty() { eprintln!(r#"用法：dmvk sos-check "<命题>" <证书.json>"#); 2 } else { cmd_sos_check(input.trim(), path.trim()) }
         }
         "selftest" => cmd_selftest(use_lean),
         "lean" => {

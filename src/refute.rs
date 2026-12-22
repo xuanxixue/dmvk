@@ -751,7 +751,9 @@ pub fn search_counterexample_adaptive(
     let diff = Expr::sub(claim.lhs.clone(), claim.rhs.clone());
 
     // 搜索只覆盖有限的初始盒；找不到反例仍然不能推出命题成立。
-    // Nat 变量从 0 开始，避免把负数区域浪费在不可能的赋值上。
+    // 简单变量-常量约束会把初始盒移到约束边界附近，避免固定 [-16,16]
+    // 永远够不到 x > 1000 这类显式限定的可行区。其他复杂约束仍由后续
+    // 区间剪枝与精确采样处理。Nat 变量从 0 开始。
     let seed: Vec<Iv> = names
         .iter()
         .map(|n| {
@@ -760,7 +762,7 @@ pub fn search_counterexample_adaptive(
                 crate::ast::Sort::Nat => (0.0, 16.0),
                 crate::ast::Sort::Int | crate::ast::Sort::Real => (-16.0, 16.0),
             };
-            Iv::new(l, h)
+            constraint_seed(n, so, &claim.constraints, Iv::new(l, h))
         })
         .collect();
 
@@ -826,6 +828,49 @@ pub fn search_counterexample_adaptive(
         }
     }
     Ok(None)
+}
+
+/// 用直接的一元常量不等式调整有限搜索盒。边界使用有理数的外包区间，
+/// 因此不会把真实可行点排除；每次命中边界后额外留出一小段采样空间。
+/// 这只是搜索启发式，未覆盖的区域仍然可能含有反例。
+fn constraint_seed(name: &str, sort: Sort, constraints: &[Constraint], mut seed: Iv) -> Iv {
+    for c in constraints {
+        let (rel, bound) = if matches!(&c.lhs, Expr::Sym(s) if s == name) {
+            (c.rel, const_rational(&c.rhs))
+        } else if matches!(&c.rhs, Expr::Sym(s) if s == name) {
+            (c.rel.flip(), const_rational(&c.lhs))
+        } else {
+            continue;
+        };
+        let Some(bound) = bound else { continue };
+        let Some(biv) = rational_to_iv(&bound) else { continue };
+        if !biv.is_finite() || biv.lo.abs().max(biv.hi.abs()) > 1.0e12 {
+            continue;
+        }
+        let center = biv.lo / 2.0 + biv.hi / 2.0;
+        let margin = (center.abs() * 0.05).max(1.0);
+        match rel {
+            Rel::Gt | Rel::Ge => {
+                seed.lo = seed.lo.max(biv.lo);
+                let hi = biv.hi + margin;
+                if hi.is_finite() { seed.hi = seed.hi.max(hi); }
+            }
+            Rel::Lt | Rel::Le => {
+                seed.hi = seed.hi.min(biv.hi);
+                let lo = biv.lo - margin;
+                if lo.is_finite() { seed.lo = seed.lo.min(lo); }
+            }
+            // 等式和不等式边界需要精确候选值，不能通过浮点盒子近似缩窄。
+            Rel::Eq | Rel::Ne => {}
+        }
+    }
+
+    // 交叉约束可能形成空盒；保持它为空，让后续按类型点数检查安全剪枝。
+    // 对 Nat 再施加自然的非负下界。
+    if sort == Sort::Nat {
+        seed.lo = seed.lo.max(0.0);
+    }
+    seed
 }
 
 /// 判断约束是否还有可能在区间盒中成立。求值遇到定义域边界时保留盒子
@@ -1219,5 +1264,26 @@ mod tests {
         let p2 = parse("x^2 >= 0").unwrap();
         let f2 = search_counterexample_adaptive(&p2.claim, &p2.ctx, 2000).unwrap();
         assert!(f2.is_none(), "x^2 >= 0 恒真，不应有反例");
+    }
+
+    #[test]
+    fn adaptive_seeds_box_from_large_positive_constraint() {
+        // 固定 [-16, 16] 会完全错过这个可行域；约束引导应把有限搜索盒
+        // 移到边界附近，并仍然通过精确赋值检查后才返回反例。
+        let p = parse("x^2 = x where x > 1000").unwrap();
+        let f = search_counterexample_adaptive(&p.claim, &p.ctx, 100).unwrap()
+            .expect("应找到约束边界附近的反例");
+        let x = &f.assignment.iter().find(|(k, _)| k == "x").unwrap().1;
+        assert!(*x > Rational::from_i64(1000));
+    }
+
+    #[test]
+    fn adaptive_seeds_box_from_reversed_negative_constraint() {
+        // 变量位于右侧时必须反转关系并把盒子移向负侧。
+        let p = parse("x^2 = x where -1000 > x").unwrap();
+        let f = search_counterexample_adaptive(&p.claim, &p.ctx, 100).unwrap()
+            .expect("应找到负侧约束边界附近的反例");
+        let x = &f.assignment.iter().find(|(k, _)| k == "x").unwrap().1;
+        assert!(*x < Rational::from_i64(-1000));
     }
 }

@@ -14,8 +14,374 @@
 //!
 //! 所有算术都走多项式精确运算（有理系数），零浮点。
 
-use crate::poly::{Poly, VarTable, VarKind};
+use crate::poly::{Mono, Poly, VarTable, VarKind};
 use crate::rational::Rational;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Explicit resource bound for imported and automatically constructed certificates.
+pub const MAX_GRAM_BASIS: usize = 64;
+
+/// A general rational Gram certificate: p = basis^T gram basis.
+/// Basis entries are ordinary monomials in the accompanying variable table.
+/// The description is display-only; verification uses only basis and gram.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GramCertificate {
+    pub basis: Vec<Mono>,
+    pub gram: Vec<Vec<Rational>>,
+    pub description: String,
+}
+
+fn ordinary_polynomial(p: &Poly, vt: &VarTable) -> Result<(), String> {
+    if p.terms.len() > crate::poly::MAX_TERMS {
+        return Err("SOS polynomial exceeds term budget".into());
+    }
+    for m in p.terms.keys() {
+        ordinary_monomial(m, vt)?;
+    }
+    Ok(())
+}
+
+fn ordinary_monomial(m: &Mono, vt: &VarTable) -> Result<(), String> {
+    if !m.exp.is_zero() || m.vars.len() > vt.len() {
+        return Err("SOS requires ordinary monomials in the supplied variable table".into());
+    }
+    let mut degree = 0u32;
+    for (i, &e) in m.vars.iter().enumerate() {
+        degree = degree.checked_add(e).ok_or("SOS monomial degree overflow")?;
+        if e != 0 && !matches!(vt.kinds[i], VarKind::Free(_)) {
+            return Err("SOS only accepts ordinary free variables".into());
+        }
+    }
+    if degree > crate::poly::MAX_DEGREE {
+        return Err("SOS monomial exceeds degree budget".into());
+    }
+    Ok(())
+}
+
+/// Exact necessary-and-sufficient PSD test for a rational symmetric matrix.
+/// Positive pivots use Schur complements. A zero pivot requires the remaining
+/// row to vanish; otherwise a 2x2 principal minor is negative. This handles
+/// singular PSD matrices without numeric tolerances or exponential minor tests.
+fn verify_psd(gram: &[Vec<Rational>]) -> Result<(), String> {
+    let n = gram.len();
+    if n == 0 || n > MAX_GRAM_BASIS || gram.iter().any(|r| r.len() != n) {
+        return Err("Gram matrix must be square with 1..=64 rows".into());
+    }
+    for i in 0..n {
+        for j in 0..i {
+            if gram[i][j] != gram[j][i] {
+                return Err("Gram matrix is not symmetric".into());
+            }
+        }
+    }
+    let mut a = gram.to_vec();
+    for k in 0..n {
+        let pivot = a[k][k].clone();
+        if pivot.is_neg() {
+            return Err(format!("Gram matrix has negative Schur pivot {}", k));
+        }
+        if pivot.is_zero() {
+            if (k + 1..n).any(|j| !a[k][j].is_zero()) {
+                return Err(format!("Gram zero pivot {} has a nonzero row", k));
+            }
+            continue;
+        }
+        for i in k + 1..n {
+            for j in i..n {
+                let correction = &(&a[i][k] * &a[k][j]) / &pivot;
+                let value = &a[i][j] - &correction;
+                a[i][j] = value.clone();
+                a[j][i] = value;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Independently reconstruct the polynomial and check exact positive
+/// semidefiniteness. Works for multivariate and higher-degree certificates;
+/// it does not assume that the automatic constructor produced the certificate.
+pub fn verify_gram_certificate(
+    p: &Poly,
+    vt: &VarTable,
+    certificate: &GramCertificate,
+) -> Result<(), String> {
+    ordinary_polynomial(p, vt)?;
+    let n = certificate.basis.len();
+    if n == 0 || n > MAX_GRAM_BASIS || certificate.gram.len() != n
+        || certificate.gram.iter().any(|r| r.len() != n)
+    {
+        return Err("Gram basis and matrix dimensions do not match budget".into());
+    }
+    let mut seen = BTreeSet::new();
+    for m in &certificate.basis {
+        ordinary_monomial(m, vt)?;
+        if !seen.insert(m.grow(vt.len())) {
+            return Err("Gram basis contains duplicate monomials".into());
+        }
+    }
+    let mut terms = BTreeMap::new();
+    for i in 0..n {
+        for j in 0..n {
+            let c = &certificate.gram[i][j];
+            if c.is_zero() { continue; }
+            let left = certificate.basis[i].grow(vt.len());
+            let right = certificate.basis[j].grow(vt.len());
+            let mut product = Mono::one(vt.len());
+            for k in 0..vt.len() {
+                product.vars[k] = left.vars[k].checked_add(right.vars[k])
+                    .ok_or("Gram basis product degree overflow")?;
+            }
+            ordinary_monomial(&product, vt)?;
+            let entry = terms.entry(product).or_insert_with(Rational::zero);
+            *entry = &*entry + c;
+        }
+    }
+    terms.retain(|_, c| !c.is_zero());
+    let reconstructed = Poly { terms };
+    if !reconstructed.sub(p)?.is_zero() {
+        return Err("Gram certificate polynomial coefficients do not match".into());
+    }
+    verify_psd(&certificate.gram)
+}
+
+/// Import a portable exact certificate. Schema:
+/// {"basis":[[0,0],[1,0]],"gram":[["1/2","0"],["0","1"]]}.
+/// Exponents are nonnegative JSON integers; coefficients are strings containing
+/// integers or exact fractions. Decimal/floating coefficients are rejected.
+pub fn verify_gram_json(p: &Poly, vt: &VarTable, input: &str) -> Result<GramCertificate, String> {
+    use crate::json::Json;
+    let root = crate::json::parse(input).map_err(|e| format!("invalid Gram JSON: {}", e))?;
+    let basis_json = root.get("basis").and_then(Json::as_array)
+        .ok_or("Gram JSON requires a basis array")?;
+    if basis_json.is_empty() || basis_json.len() > MAX_GRAM_BASIS {
+        return Err("Gram basis count is outside 1..=64".into());
+    }
+    let mut basis = Vec::with_capacity(basis_json.len());
+    for (idx, item) in basis_json.iter().enumerate() {
+        let exps = item.as_array().ok_or_else(|| format!("basis[{}] must be an exponent array", idx))?;
+        if exps.len() > vt.len() { return Err(format!("basis[{}] exceeds variable count", idx)); }
+        let mut mono = Mono::one(vt.len());
+        for (var, exp) in exps.iter().enumerate() {
+            let raw = match exp { Json::Num(s) => s, _ => return Err("basis exponents must be JSON integers".into()) };
+            mono.vars[var] = raw.parse::<u32>().map_err(|_| "invalid nonnegative exponent")?;
+        }
+        basis.push(mono);
+    }
+    let rows = root.get("gram").and_then(Json::as_array)
+        .ok_or("Gram JSON requires a gram matrix array")?;
+    if rows.len() != basis.len() { return Err("Gram JSON row count differs from basis length".into()); }
+    let mut gram = Vec::with_capacity(rows.len());
+    for (i, row) in rows.iter().enumerate() {
+        let cells = row.as_array().ok_or_else(|| format!("gram[{}] must be an array", i))?;
+        if cells.len() != basis.len() { return Err(format!("gram[{}] is not square", i)); }
+        let mut values = Vec::with_capacity(cells.len());
+        for (j, cell) in cells.iter().enumerate() {
+            let text = match cell {
+                Json::Str(s) => s.as_str(),
+                Json::Num(s) if !s.contains('.') && !s.contains('e') && !s.contains('E') => s.as_str(),
+                _ => return Err(format!("gram[{}][{}] must be an exact integer/fraction string", i, j)),
+            };
+            values.push(Rational::from_dec_str(text)
+                .ok_or_else(|| format!("invalid rational at gram[{}][{}]", i, j))?);
+        }
+        gram.push(values);
+    }
+    let description = describe_gram(&basis, &gram, vt);
+    let certificate = GramCertificate { basis, gram, description };
+    verify_gram_certificate(p, vt, &certificate)?;
+    Ok(certificate)
+}
+
+/// Serialize a certificate in the portable schema accepted by the JSON importer.
+pub fn gram_certificate_to_json(certificate: &GramCertificate) -> String {
+    let basis = certificate.basis.iter().map(|m| {
+        format!("[{}]", m.vars.iter().map(ToString::to_string).collect::<Vec<_>>().join(","))
+    }).collect::<Vec<_>>().join(",");
+    let gram = certificate.gram.iter().map(|row| {
+        format!("[{}]", row.iter().map(|q| crate::json::quote(&q.to_string()))
+            .collect::<Vec<_>>().join(","))
+    }).collect::<Vec<_>>().join(",");
+    format!(r#"{{"basis":[{}],"gram":[{}]}}"#, basis, gram)
+}
+
+fn describe_gram(basis: &[Mono], gram: &[Vec<Rational>], vt: &VarTable) -> String {
+    let names = basis.iter().map(|m| {
+        let mut terms = BTreeMap::new();
+        terms.insert(m.clone(), Rational::one());
+        Poly { terms }.to_string_with(vt, false)
+    }).collect::<Vec<_>>().join(", ");
+    let rows = gram.iter().map(|r| format!("[{}]", r.iter()
+        .map(ToString::to_string).collect::<Vec<_>>().join(", ")))
+        .collect::<Vec<_>>().join(", ");
+    format!("exact Gram certificate: p=v^T Q v; v=[{}]; Q=[{}]; coefficients reconstructed and PSD checked by exact Schur complements", names, rows)
+}
+
+/// Construct a Gram matrix by deterministic exact completion of squares.
+/// This is complete for ordinary multivariate quadratic polynomials. For higher
+/// degrees it is a conservative heuristic, including many sparse perfect
+/// squares and sums of monomial squares. Failure is not a nonnegativity test.
+fn complete_squares(p: &Poly, vt: &VarTable) -> Result<GramCertificate, String> {
+    let mut remaining = p.add(&Poly::zero())?.grow(vt.len());
+    let mut squares: Vec<(Rational, Poly)> = Vec::new();
+    let mut budget = MAX_GRAM_BASIS * MAX_GRAM_BASIS;
+    while !remaining.is_zero() {
+        if squares.len() >= MAX_GRAM_BASIS {
+            return Err("SOS square count budget exhausted".into());
+        }
+        let (leading, weight) = remaining.terms.iter().next_back().unwrap();
+        if !weight.is_pos() || leading.vars.iter().any(|e| e % 2 != 0) {
+            return Err("Exact completion of squares did not find a certificate".into());
+        }
+        let root = Mono { vars: leading.vars.iter().map(|e| e / 2).collect(),
+            exp: crate::poly::Angle::zero() };
+        let weight = weight.clone();
+        let source = remaining.clone();
+        let mut q = Poly::zero();
+        q.terms.insert(root.clone(), Rational::one());
+        loop {
+            if budget == 0 { return Err("SOS completion budget exhausted".into()); }
+            budget -= 1;
+            remaining = source.sub(&q.mul(&q)?.scale(&weight))?;
+            let (m, c) = match remaining.terms.iter().next_back() {
+                Some(term) => term,
+                None => break,
+            };
+            if m.vars.iter().zip(&root.vars).any(|(a, b)| a < b) { break; }
+            let next = Mono { vars: m.vars.iter().zip(&root.vars)
+                .map(|(a, b)| a - b).collect(), exp: crate::poly::Angle::zero() };
+            if next >= root || q.terms.contains_key(&next) { break; }
+            let coefficient = c / &(&Rational::from_i64(2) * &weight);
+            q.terms.insert(next, coefficient);
+            if q.terms.len() > MAX_GRAM_BASIS {
+                return Err("SOS square basis budget exhausted".into());
+            }
+        }
+        squares.push((weight, q));
+    }
+    let mut monomials = BTreeSet::new();
+    for (_, q) in &squares { monomials.extend(q.terms.keys().cloned()); }
+    if monomials.len() > MAX_GRAM_BASIS { return Err("SOS Gram basis budget exhausted".into()); }
+    if monomials.is_empty() { monomials.insert(Mono::one(vt.len())); }
+    let basis: Vec<_> = monomials.into_iter().collect();
+    let index: BTreeMap<_, _> = basis.iter().cloned().enumerate().map(|(i, m)| (m, i)).collect();
+    let mut gram = vec![vec![Rational::zero(); basis.len()]; basis.len()];
+    for (weight, q) in squares {
+        for (m, c) in &q.terms {
+            for (other, d) in &q.terms {
+                let (i, j) = (index[m], index[other]);
+                gram[i][j] = &gram[i][j] + &(&weight * &(c * d));
+            }
+        }
+    }
+    let description = describe_gram(&basis, &gram, vt);
+    Ok(GramCertificate { basis, gram, description })
+}
+
+/// Bounded deterministic search over the one free Gram parameter for a binary
+/// homogeneous quartic. With v=[x^2,xy,y^2], all entries except Q[1,1] are
+/// fixed by the five polynomial coefficients. Every accepted matrix is still
+/// checked by full coefficient reconstruction and the exact PSD verifier.
+fn search_binary_homogeneous_quartic(
+    p: &Poly,
+    vt: &VarTable,
+) -> Result<GramCertificate, String> {
+    ordinary_polynomial(p, vt)?;
+    let active: Vec<usize> = (0..vt.len()).filter(|&i| {
+        p.terms.keys().any(|m| m.vars.get(i).copied().unwrap_or(0) != 0)
+    }).collect();
+    if active.len() != 2 { return Err("not a binary form".into()); }
+    let (x, y) = (active[0], active[1]);
+    let mut coeff = vec![Rational::zero(); 5];
+    for (m, c) in &p.terms {
+        let degree: u32 = m.vars.iter().sum();
+        if degree != 4 { return Err("not a homogeneous quartic".into()); }
+        for i in 0..vt.len() {
+            if i != x && i != y && m.vars.get(i).copied().unwrap_or(0) != 0 {
+                return Err("quartic has more than two variables".into());
+            }
+        }
+        let ex = m.vars.get(x).copied().unwrap_or(0);
+        let ey = m.vars.get(y).copied().unwrap_or(0);
+        if ex + ey != 4 { return Err("quartic is not homogeneous in its active variables".into()); }
+        coeff[(4 - ex) as usize] = c.clone();
+    }
+    let (a, b, c, d, e) = (
+        coeff[0].clone(), coeff[1].clone(), coeff[2].clone(),
+        coeff[3].clone(), coeff[4].clone(),
+    );
+    let two = Rational::from_i64(2);
+    let half_b = &b / &two;
+    let half_d = &d / &two;
+    let mut scale = Rational::one();
+    for q in [&a, &b, &c, &d, &e] { scale = &scale + &q.abs(); }
+
+    // Parameter t=Q[1,1]. A bounded rational grid finds useful Gram matrices
+    // while making the search cost and failure semantics explicit.
+    for denominator in 1..=32i64 {
+        for numerator in 0..=64i64 {
+            let fraction = Rational::new(
+                crate::bigint::BigInt::from_i64(numerator),
+                crate::bigint::BigInt::from_i64(denominator),
+            )?;
+            let t = &scale * &fraction;
+            let q02 = &(&c - &t) / &two;
+            let basis = vec![
+                monomial(vt.len(), &[(x, 2)]),
+                monomial(vt.len(), &[(x, 1), (y, 1)]),
+                monomial(vt.len(), &[(y, 2)]),
+            ];
+            let gram = vec![
+                vec![a.clone(), half_b.clone(), q02.clone()],
+                vec![half_b.clone(), t, half_d.clone()],
+                vec![q02, half_d.clone(), e.clone()],
+            ];
+            let candidate = GramCertificate {
+                description: String::new(), basis, gram,
+            };
+            if verify_gram_certificate(p, vt, &candidate).is_ok() {
+                return Ok(GramCertificate {
+                    description: describe_gram(&candidate.basis, &candidate.gram, vt),
+                    ..candidate
+                });
+            }
+        }
+    }
+    Err("binary quartic Gram parameter not found in bounded rational search".into())
+}
+
+fn monomial(nvars: usize, exponents: &[(usize, u32)]) -> Mono {
+    let mut m = Mono::one(nvars);
+    for &(var, degree) in exponents { m.vars[var] = degree; }
+    m
+}
+
+/// General SOS entry point. Every result is checked by the same public verifier
+/// used for imported certificates. Higher-degree search is not complete.
+pub fn prove_nonneg(p: &Poly, vt: &VarTable) -> Result<GramCertificate, String> {
+    ordinary_polynomial(p, vt)?;
+    let candidate = match complete_squares(p, vt) {
+        Ok(c) => c,
+        Err(completion_error) => {
+            if let Ok(c) = search_binary_homogeneous_quartic(p, vt) {
+                c
+            } else {
+            // Keep the previous bounded quartic Gram search as a fallback.
+                let old = prove_nonneg_univariate(p, vt).map_err(|_| completion_error)?;
+                let u = Univariate::from_poly(p, vt)?;
+                let basis: Vec<_> = (0..old.gram.len()).map(|degree| {
+                    let mut m = Mono::one(vt.len());
+                    if degree != 0 { m.vars[u.var_id] = degree as u32; }
+                    m
+                }).collect();
+                let description = describe_gram(&basis, &old.gram, vt);
+                GramCertificate { basis, gram: old.gram, description }
+            }
+        }
+    };
+    verify_gram_certificate(p, vt, &candidate)?;
+    Ok(candidate)
+}
 
 /// 一元多项式（升幂系数表示 + 变量表）。用于 SOS 的专用轻量表示。
 pub struct Univariate {
@@ -632,5 +998,102 @@ mod tests {
         // 分数完全平方：9/16 = (3/4)²
         let q = Rational::new(crate::bigint::BigInt::from_i64(9), crate::bigint::BigInt::from_i64(16)).unwrap();
         assert_eq!(rational_sqrt(&q), Some(Rational::new(crate::bigint::BigInt::from_i64(3), crate::bigint::BigInt::from_i64(4)).unwrap()));
+    }
+
+    fn mono(vt: &VarTable, exps: &[u32]) -> Mono {
+        let mut m = Mono::one(vt.len());
+        for (i, e) in exps.iter().enumerate() { m.vars[i] = *e; }
+        m
+    }
+
+    #[test]
+    fn general_gram_verifies_multivariate_quadratic() {
+        let (p, vt) = poly_from("x^2 + 2*x*y + y^2");
+        let cert = GramCertificate {
+            basis: vec![mono(&vt, &[0, 0]), mono(&vt, &[1, 0]), mono(&vt, &[0, 1])],
+            gram: vec![
+                vec![Rational::zero(), Rational::zero(), Rational::zero()],
+                vec![Rational::zero(), Rational::one(), Rational::one()],
+                vec![Rational::zero(), Rational::one(), Rational::one()],
+            ],
+            description: "test".into(),
+        };
+        verify_gram_certificate(&p, &vt, &cert).unwrap();
+    }
+
+    #[test]
+    fn general_gram_accepts_singular_psd_matrix() {
+        let (p, vt) = poly_from("(x+1)^2");
+        let cert = GramCertificate {
+            basis: vec![mono(&vt, &[0]), mono(&vt, &[1])],
+            gram: vec![
+                vec![Rational::one(), Rational::one()],
+                vec![Rational::one(), Rational::one()],
+            ],
+            description: "test".into(),
+        };
+        verify_gram_certificate(&p, &vt, &cert).unwrap();
+    }
+
+    #[test]
+    fn general_gram_rejects_indefinite_multivariate_witness() {
+        let (p, vt) = poly_from("x^2 + y^2");
+        let cert = GramCertificate {
+            basis: vec![mono(&vt, &[1, 0]), mono(&vt, &[0, 1])],
+            gram: vec![
+                vec![Rational::from_i64(-1), Rational::zero()],
+                vec![Rational::zero(), Rational::from_i64(-1)],
+            ],
+            description: "test".into(),
+        };
+        assert!(verify_gram_certificate(&p, &vt, &cert).is_err());
+    }
+
+    #[test]
+    fn general_constructor_handles_multivariate_square() {
+        let (p, vt) = poly_from("x^2 + 2*x*y + y^2");
+        let cert = prove_nonneg(&p, &vt).unwrap();
+        verify_gram_certificate(&p, &vt, &cert).unwrap();
+    }
+
+    #[test]
+    fn binary_quartic_gram_search_finds_certificate_after_square_completion_stalls() {
+        // This positive-definite form has a rational Gram witness, but greedy
+        // completion leaves an odd xy^3 term after its first square. The
+        // bounded one-parameter Gram search should recover the full witness.
+        let (p, vt) = poly_from("2*x^4 + 2*x^3*y + 2*x^2*y^2 + 2*x*y^3 + 2*y^4");
+        assert!(complete_squares(&p, &vt).is_err());
+
+        let cert = prove_nonneg(&p, &vt).unwrap();
+        assert_eq!(cert.basis.len(), 3);
+        assert_eq!(cert.gram[0][0], Rational::from_i64(2));
+        assert!(cert.gram[1][1].is_pos());
+        assert_eq!(cert.gram[2][2], Rational::from_i64(2));
+        verify_gram_certificate(&p, &vt, &cert).unwrap();
+    }
+
+    #[test]
+    fn binary_quartic_gram_search_rejects_negative_form() {
+        let (p, vt) = poly_from("x^4 - 3*x^2*y^2 + y^4");
+        assert!(prove_nonneg(&p, &vt).is_err());
+    }
+
+    #[test]
+    fn gram_json_import_is_exact_and_round_trips() {
+        let (p, vt) = poly_from("x^2 + 2*x*y + y^2");
+        let cert = prove_nonneg(&p, &vt).unwrap();
+        let json = gram_certificate_to_json(&cert);
+        let imported = verify_gram_json(&p, &vt, &json).unwrap();
+        assert_eq!(imported.basis, cert.basis);
+        assert_eq!(imported.gram, cert.gram);
+    }
+
+    #[test]
+    fn gram_json_rejects_float_coefficients_and_bad_identity() {
+        let (p, vt) = poly_from("x^2");
+        assert!(verify_gram_json(&p, &vt,
+            r#"{"basis":[[1]],"gram":[[0.5]]}"#).is_err());
+        assert!(verify_gram_json(&p, &vt,
+            r#"{"basis":[[0],[1]],"gram":[["1","0"],["0","1"]]}"#).is_err());
     }
 }

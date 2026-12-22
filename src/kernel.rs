@@ -239,7 +239,7 @@ fn verify_claim(input: &str, claim: &Claim, ctx: &Ctx, opts: &Options) -> Report
     if opts.use_lean {
         match verdict {
             Verdict::Exact => {
-                let r = lean::prove(claim);
+                let r = lean::prove(claim, ctx);
                 lean_src = Some(r.source.clone());
                 lean_out = Some(r.output.clone());
                 if r.ok {
@@ -259,7 +259,7 @@ fn verify_claim(input: &str, claim: &Claim, ctx: &Ctx, opts: &Options) -> Report
                         })
                         .collect();
                     if asg.len() == ce.assignment.len() {
-                        let r = lean::check_counterexample(claim, &asg);
+                        let r = lean::check_counterexample(claim, ctx, &asg);
                         lean_src = Some(r.source.clone());
                         lean_out = Some(r.output.clone());
                         steps.push(if r.ok {
@@ -428,7 +428,7 @@ fn decide_algebraic(
                     } else {
                         dr.scale(&Rational::from_i64(-1))
                     };
-                    if let Ok(proof) = crate::sos::prove_nonneg_univariate(&target, vt) {
+                    if let Ok(proof) = crate::sos::prove_nonneg(&target, vt) {
                         let detail = format!(
                             "SOS精确证书：{}×{} 精确 Gram 矩阵；{}",
                             proof.gram.len(), proof.gram.len(), proof.description
@@ -677,6 +677,13 @@ mod tests {
         assert_eq!(r.verdict, Verdict::Certified, "{}", r.headline);
         assert_eq!(r.cert.kind, CertKind::SumOfSquares);
         assert!(r.cert.steps.iter().any(|s| s.contains("SOS精确证书")));
+    }
+
+    #[test]
+    fn sos_proves_multivariate_square_inequality() {
+        let r = v("x^2 + 2*x*y + y^2 >= 0");
+        assert_eq!(r.verdict, Verdict::Certified, "{}", r.headline);
+        assert_eq!(r.cert.kind, CertKind::SumOfSquares);
     }
 
     #[test]
