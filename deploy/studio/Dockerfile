@@ -1,5 +1,8 @@
 # DMVK 创空间镜像 —— 零外部依赖的确定性数学验证内核
 # Rust 服务（HTTP + MCP over HTTP）直接监听 0.0.0.0:7860（ModelScope 创空间唯一对外端口）。
+# rust:1.83-bookworm 是已验证可用的基础镜像；
+# 源码已避免使用 Rust 1.86+ 的 f64::next_up/next_down 与 1.89+ 的 File::lock，
+# 因此该版本编译器即可完整构建。
 FROM rust:1.83-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./

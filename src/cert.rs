@@ -9,6 +9,7 @@
 use crate::sha256;
 use std::fmt::Write as _;
 use std::io::{Read, Seek, SeekFrom, Write as IoWrite};
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// UTC 时间戳（ISO 8601）。零依赖实现。
@@ -381,7 +382,8 @@ impl Ledger {
             .append(true)
             .open(&self.path)
             .map_err(|e| format!("打开账本失败：{}", e))?;
-        f.lock().map_err(|e| format!("获取账本锁失败：{}", e))?;
+        // 跨进程互斥：防止两个进程同时追加导致哈希链断裂。
+        let _guard = FileLock::acquire(&self.path, 10_000)?;
 
         // 持锁期间从磁盘重新读取真实链头
         let mut content = String::new();
@@ -423,7 +425,7 @@ impl Ledger {
             .and_then(|_| f.flush())
             .map_err(|e| format!("写入账本失败：{}", e))?;
         f.sync_all().map_err(|e| format!("落盘失败：{}", e))?;
-        f.unlock().map_err(|e| format!("释放账本锁失败：{}", e))?;
+        // 锁由 _guard 的 Drop 自动释放（删除锁文件）。
 
         self.seq = seq + 1;
         self.last_hash = rec.hash.clone();
@@ -523,6 +525,92 @@ fn parse_record(line: &str) -> Option<Record> {
         prev_hash: json_field(line, "prev_hash")?,
         hash: json_field(line, "hash")?,
     })
+}
+
+/// 跨进程互斥锁（零依赖实现）。
+///
+/// 不用 `std::fs::File::lock`（该 API 需要 Rust 1.89+），改为经典的
+/// "原子创建锁文件"互斥：`create_new` 在同一文件系统上是原子操作，
+/// 因此两个进程只有一个能创建成功。锁文件内写入持有者 PID 与时间戳，
+/// 用于识别陈旧锁（进程崩溃后残留）。
+///
+/// 账本场景下这是必需的：两个进程同时追加会破坏哈希链。
+pub struct FileLock {
+    path: PathBuf,
+    held: bool,
+}
+
+impl FileLock {
+    /// 尝试获取账本锁，最长等待 `wait_ms` 毫秒。
+    pub fn acquire(path: &Path, wait_ms: u64) -> Result<FileLock, String> {
+        let lock_path = PathBuf::from(format!("{}.lock", path.display()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut f) => {
+                    let _ = writeln!(f, "{} {}", std::process::id(), now_iso());
+                    let _ = f.flush();
+                    return Ok(FileLock { path: lock_path, held: true });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // 已有锁：判断是否为陈旧锁（持有进程已不存在）
+                    if is_stale_lock(&lock_path) {
+                        let _ = std::fs::remove_file(&lock_path);
+                        continue;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(format!(
+                            "获取账本锁超时（{} 已被其他进程持有）",
+                            lock_path.display()
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(e) => {
+                    return Err(format!("获取账本锁失败：{}", e));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        if self.held {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// 锁文件里的 PID 是否已经不存在（陈旧锁判定）。
+fn is_stale_lock(lock_path: &Path) -> bool {
+    let content = match std::fs::read_to_string(lock_path) {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    let pid: u32 = match content.split_whitespace().next().and_then(|s| s.parse().ok()) {
+        Some(p) => p,
+        None => return false,
+    };
+    if pid == std::process::id() {
+        return false;
+    }
+    // Unix 下 /proc 可判定进程存活；Windows 下退化为"锁文件过旧即视为陈旧"。
+    #[cfg(unix)]
+    {
+        return !Path::new(&format!("/proc/{}", pid)).exists();
+    }
+    #[cfg(not(unix))]
+    {
+        match std::fs::metadata(lock_path).and_then(|m| m.modified()) {
+            Ok(t) => t.elapsed().map(|d| d.as_secs() > 300).unwrap_or(false),
+            Err(_) => false,
+        }
+    }
 }
 
 #[cfg(test)]

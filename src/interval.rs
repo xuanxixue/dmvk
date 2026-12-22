@@ -19,17 +19,46 @@ pub struct Iv {
     pub hi: f64,
 }
 
+/// 严格向外扩宽一个 ulp（IEEE-754 双精度）。
+///
+/// 用位操作实现，不依赖 `f64::next_up` / `next_down`（后者需要 Rust 1.86+），
+/// 语义与标准库一致：正数向 +∞ 走，负数向 −∞ 走，±0 分别落到最小正/负正规数。
 fn dn(x: f64) -> f64 {
     if x.is_nan() {
         return f64::NEG_INFINITY;
     }
-    x.next_down()
+    if x == f64::NEG_INFINITY {
+        return x;
+    }
+    if x == 0.0 {
+        // ±0.0 → 最小的负 subnormal（向下）
+        return f64::from_bits(1u64 << 63 | 1);
+    }
+    let bits = x.to_bits();
+    if x > 0.0 {
+        f64::from_bits(bits - 1)
+    } else {
+        f64::from_bits(bits + 1)
+    }
 }
+
 fn up(x: f64) -> f64 {
     if x.is_nan() {
         return f64::INFINITY;
     }
-    x.next_up()
+    if x == f64::INFINITY {
+        return x;
+    }
+    if x == 0.0 {
+        // ±0.0 → 最小的正 subnormal（向上）
+        return f64::from_bits(1);
+    }
+    let bits = x.to_bits();
+    if x > 0.0 {
+        f64::from_bits(bits + 1)
+    } else {
+        f64::from_bits(bits - 1)
+    }
 }
 
 /// π 的严格区间（硬编码的数学常数界，lo < π < hi）
@@ -594,5 +623,38 @@ mod tests {
         let sum = s.mul(&s).add(&c.mul(&c));
         assert!(sum.lo <= 1.0 && sum.hi >= 1.0, "{:?}", sum);
         assert!(sum.width() < 1e-10);
+    }
+
+    /// 手写位操作版 dn/up 必须与标准库 next_down/next_up 语义完全一致。
+    /// 标准库需要 Rust 1.86+，本项目为了兼容旧编译器自己实现了等价逻辑，
+    /// 这里用标准库做交叉验证（仅测试期使用，不影响生产构建）。
+    #[test]
+    fn ulp_helpers_match_stdlib() {
+        let samples = [
+            0.0f64,
+            -0.0f64,
+            1.0,
+            -1.0,
+            0.5,
+            -0.5,
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            f64::from_bits(1),
+            -f64::from_bits(1),
+            f64::from_bits(0x8000_0000_0000_0001),
+            1e308,
+            -1e308,
+            3.141592653589793,
+            -2.718281828459045,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        for &x in &samples {
+            assert_eq!(dn(x).to_bits(), x.next_down().to_bits(), "dn({:e})", x);
+            assert_eq!(up(x).to_bits(), x.next_up().to_bits(), "up({:e})", x);
+        }
+        // NaN 走特殊分支：dn → -∞，up → +∞
+        assert_eq!(dn(f64::NAN), f64::NEG_INFINITY);
+        assert_eq!(up(f64::NAN), f64::INFINITY);
     }
 }
