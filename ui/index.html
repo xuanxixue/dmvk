@@ -492,13 +492,17 @@ async function verifyRun(){
   if(!input)return;
   $('verifyGo').disabled=true;
   $('verifyErr').classList.add('hidden');
+  const loadingTimer=setTimeout(()=>{$('verifyErr').textContent='内核处理中…首次加载 Mathlib 可能需 1~3 分钟，请稍候';$('verifyErr').classList.remove('hidden').classList.add('error-msg');},4000);
   try{
     const r=await fetch('/verify',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({input})});
     const j=await r.json();
     if(j.error)throw new Error(j.error);
+    clearTimeout(loadingTimer);
+    $('verifyErr').classList.add('hidden');$('verifyErr').textContent='';
     renderVerify(j);
     loadLedger();
   }catch(e){
+    clearTimeout(loadingTimer);
     $('verifyErr').textContent='验证失败：'+e.message;
     $('verifyErr').classList.remove('hidden').classList.add('error-msg');
   }finally{$('verifyGo').disabled=false;}
