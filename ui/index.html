@@ -1114,7 +1114,7 @@ function openCheckTool(id){
     });
   } else if(id==='sos'){
     panel.innerHTML='<div class="card" style="border-color:var(--acc)"><h2>SOS 非负性证书</h2><div class="desc">输入无约束多项式不等式，如 x^2 - 2*x + 1 >= 0；内核构造精确平方和证书并复核</div>'+
-      '<input type="text" id="sos_exp" class="mono" placeholder="如 x^2 + y^2 >= 0"><button class="btn mt8" id="sos_go">生成证书</button><div id="sos_r"></div></div>';
+      '<input type="text" id="sos_exp" class="mono" placeholder="如 x^2 + y^2 >= 0"><button class="btn mt8" id="sos_go">生成证书</button><button class="btn ghost mt8" id="sos_chk">复核证书</button><div id="sos_r"></div></div>';
     $('sos_go').addEventListener('click',async()=>{
       const inp=$('sos_exp').value.trim();
       if(!inp)return;
@@ -1125,6 +1125,7 @@ function openCheckTool(id){
         const j=await r.json();
         if(j.error){$('sos_r').innerHTML='<div class="error-msg">'+esc(j.error)+'</div>';return;}
         const c=j.certificate||{};
+        window._sosCert={input:inp,certificate:c};
         let basis='';
         if(c.basis&&c.basis.length){basis='<div class="hint">Gram 基（'+c.basis.length+'）: '+c.basis.map(b=>esc(String(b))).join(', ')+'</div>';}
         else if(c.terms){basis='<div class="hint">平方项: '+esc(JSON.stringify(c.terms))+'</div>';}
@@ -1132,10 +1133,21 @@ function openCheckTool(id){
         $('sos_r').innerHTML='<div class="result"><div class="final-box" style="border-color:var(--ok)"><span class="lbl">证书</span><span class="val mono">'+esc(j.status||'CERTIFIED')+'</span><span class="verdict ok">'+esc(j.description||'非负性已证')+'</span></div>'+basis+'</div>';
       }catch(err){$('sos_r').innerHTML='<div class="error-msg">调用内核失败：'+err.message+'</div>';}
     });
+    $('sos_chk').addEventListener('click',async()=>{
+      const sc=window._sosCert;
+      if(!sc||!sc.certificate){$('sos_r').innerHTML='<div class="error-msg">请先生成一次证书再复核</div>';return;}
+      if(!kernelOnline){$('sos_r').innerHTML='<div class="error-msg">内核离线，无法复核证书。请先启动：dmvk serve --port 8377</div>';return;}
+      try{
+        const r=await fetch(DMVK_URL+'/sos/check',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(sc)});
+        const j=await r.json();
+        if(j.error){$('sos_r').innerHTML='<div class="error-msg">'+esc(j.error)+'</div>';return;}
+        $('sos_r').innerHTML='<div class="result"><div class="final-box" style="border-color:var(--ok)"><span class="lbl">复核</span><span class="val mono">'+(j.valid?'VALID':'INVALID')+'</span><span class="verdict ok">'+esc(j.description||'外部 Gram 证书复核通过')+'</span></div><div class="hint">基大小：'+esc(String(j.basis_size))+'</div></div>';
+      }catch(err){$('sos_r').innerHTML='<div class="error-msg">复核调用失败：'+err.message+'</div>';}
+    });
   } else if(id==='integral'){
     panel.innerHTML='<div class="card" style="border-color:var(--acc)"><h2>符号积分证书</h2><div class="desc">输入被积表达式，如 1/(x^2-1) 或 x^2+3*x；内核给出原函数并求导复核</div>'+
       '<div class="row"><input type="text" id="int_exp" class="mono" placeholder="如 1/(x^2-1)"><input type="text" id="int_var" class="mono" style="max-width:80px" value="x"></div>'+
-      '<button class="btn mt8" id="int_go">积分并复核</button><div id="int_r"></div></div>';
+      '<button class="btn mt8" id="int_go">积分并复核</button><button class="btn ghost mt8" id="int_chk">复核证书</button><div id="int_r"></div></div>';
     $('int_go').addEventListener('click',async()=>{
       const inp=$('int_exp').value.trim(),v=$('int_var').value.trim()||'x';
       if(!inp)return;
@@ -1145,9 +1157,21 @@ function openCheckTool(id){
         const r=await fetch(DMVK_URL+'/integrate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({input:inp,variable:v})});
         const j=await r.json();
         if(j.error){$('int_r').innerHTML='<div class="error-msg">'+esc(j.error)+'</div>';return;}
+        window._intCert=j.certificate||null;
         $('int_r').innerHTML='<div class="result"><div class="final-box" style="border-color:var(--ok)"><span class="lbl">原函数</span><span class="val mono">'+esc(j.antiderivative||'')+'</span><span class="verdict ok">'+(j.verified?'求导复核通过':'')+'</span></div>'+
           '<div class="hint">对 '+esc(v)+' 积分，证书已精确验证</div></div>';
       }catch(err){$('int_r').innerHTML='<div class="error-msg">调用内核失败：'+err.message+'</div>';}
+    });
+    $('int_chk').addEventListener('click',async()=>{
+      const cert=window._intCert;
+      if(!cert){$('int_r').innerHTML='<div class="error-msg">请先生成一次积分证书再复核</div>';return;}
+      if(!kernelOnline){$('int_r').innerHTML='<div class="error-msg">内核离线，无法复核证书。请先启动：dmvk serve --port 8377</div>';return;}
+      try{
+        const r=await fetch(DMVK_URL+'/integrate/check',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({certificate:cert})});
+        const j=await r.json();
+        if(j.error){$('int_r').innerHTML='<div class="error-msg">'+esc(j.error)+'</div>';return;}
+        $('int_r').innerHTML='<div class="result"><div class="final-box" style="border-color:var(--ok)"><span class="lbl">复核</span><span class="val mono">'+(j.valid?'VALID':'INVALID')+'</span><span class="verdict ok">'+esc(j.method||'精确求导复核通过')+'</span></div></div>';
+      }catch(err){$('int_r').innerHTML='<div class="error-msg">复核调用失败：'+err.message+'</div>';}
     });
   } else if(id==='dimension'){
     panel.innerHTML='<div class="card" style="border-color:var(--acc)"><h2>物理量纲检查</h2><div class="desc">选择左右两边的物理量，检查公式量纲是否一致</div>'+
