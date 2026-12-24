@@ -34,8 +34,16 @@ B.append({"t": "title",
     "zh": "一道悬置九年循环不等式的精确 Positivstellensatz 证书与 Lean 4 形式化证明——兼论 DMVK 验证内核的专项能力升级",
     "en": "An Exact Positivstellensatz Certificate and a Lean 4 Formal Proof of an Open Cyclic Inequality: A Case Study of Capability-Driven Upgrades to the DMVK Verification Kernel"})
 B.append({"t": "author",
-    "zh": "玄曦雪（Xuan Xixue）　·　2026 年 12 月",
-    "en": "Xuan Xixue (玄曦雪)　·　December 2026"})
+    "zh": ["Yue Zhang",
+           "南京绮梦星绘科技有限公司（Nanjing Qimeng Xinghui Technology Co., Ltd.）",
+           "Email: zy457689023@outlook.com",
+           "https://xuanxixue-aether.app.workbuddy.host/index.html",
+           "2026 年 12 月"],
+    "en": ["Yue Zhang",
+           "Nanjing Qimeng Xinghui Technology Co., Ltd.",
+           "Email: zy457689023@outlook.com",
+           "https://xuanxixue-aether.app.workbuddy.host/index.html",
+           "December 2026"]})
 B.append({"t": "abstract",
     "zh": "本文给出一道在 Math Stack Exchange 上自 2017 年 11 月提出后长期无正式回答的循环不等式（问题 Q2524918）的严格证明：对非负实数 $x,y,z$ 满足 $x^2+y^2+z^2=12$，证明 $\\sum_{\\mathrm{cyc}}(x+y)/(4+yz)\\ge 3/2$。证明采用带约束的 Positivstellensatz 证书：将原式归一化到球面第一卦限 $u^2+v^2+w^2=3,\\ u,v,w\\ge 0$，通过差基二次型参数化编码取等点 $(1,1,1)$ 处的互补松弛条件，利用整数零空间上的 Adam 特征值惩罚搜索与 LLL 格基约化后的统一十进制分母有理化，得到分母均整除 $20000$ 的精确有理 Gram 矩阵与乘子多项式。我们同步对自研验证内核 DMVK 进行了专项升级，新增多乘子块 Positivstellensatz 精确有理复核与 Lean 源码导出模块，并修复了 Windows 环境下 Mathlib 全量导入映射失败导致的静默降级。该不等式随后经由三条相互独立的途径确认：DMVK 精确有理 Schur 补复核（CERTIFIED）、Lean 4.37.1 内核对通分多项式形式及原始分式形式的独立编译验证（公理仅为 propext、Classical.choice、Quot.sound，不含 sorryAx），以及仅依赖 Python 标准库 fractions.Fraction 的独立脚本复核。全文公开证书、源码与固定 commit 永久链接，并如实讨论方法局限与非首发边界。",
     "en": "We present a rigorous proof of a cyclic inequality on Math Stack Exchange (problem Q2524918) that had received no formal answer since its posting in November 2017: for nonnegative reals $x,y,z$ with $x^2+y^2+z^2=12$, we prove $\\sum_{\\mathrm{cyc}}(x+y)/(4+yz)\\ge 3/2$. The proof is carried by a constrained Positivstellensatz certificate. After normalizing to the first octant of the sphere $u^2+v^2+w^2=3,\\ u,v,w\\ge 0$, we encode the complementary-slackness condition at the equality point $(1,1,1)$ through a difference-basis quadratic parameterization. Using an Adam eigenvalue-penalty search on an exact integer nullspace basis followed by LLL lattice reduction and rational reconstruction with a common terminating-decimal denominator, we obtain exact rational Gram matrices and multiplier polynomials whose denominators all divide $20000$. Alongside the mathematical proof, we upgrade our verification kernel DMVK with a multi-block Positivstellensatz exact rational verifier and Lean source exporter, and fix a silent fallback to core Lean tactics caused by failed full Mathlib .olean mapping on Windows. The inequality is then confirmed through three mutually independent channels: exact rational Schur-complement verification by DMVK (CERTIFIED), independent Lean 4.37.1 kernel compilation of both the cleared-denominator polynomial form and the original fractional statement (relying only on propext, Classical.choice, Quot.sound, with no sorryAx), and a standalone verifier script using only the Python standard library fractions.Fraction. All certificates, sources, and pinned commit permalinks are made public, and we explicitly discuss limitations and provenance boundaries.",
@@ -287,7 +295,9 @@ CSS = """
 body { font-family: "Times New Roman", "SimSun", "Songti SC", serif; font-size: 10.5pt; line-height: 1.55; color: #111; margin: 0; text-align: justify; overflow-x: hidden; }
 body.zh { font-family: "SimSun", "Songti SC", "Times New Roman", serif; }
 .title { font-size: 15.5pt; font-weight: bold; text-align: center; line-height: 1.35; margin: 4px 0 10px 0; font-family: "SimHei", "Microsoft YaHei", "Times New Roman", sans-serif; }
-.author { text-align: center; font-size: 11pt; margin-bottom: 14px; color: #333; }
+.author { text-align: center; font-size: 10.2pt; margin-bottom: 14px; color: #333; line-height: 1.5; }
+.author .aname { font-size: 12.8pt; font-weight: bold; color: #111; margin-bottom: 2px; }
+.author .aline { font-size: 9.8pt; color: #333; }
 .abstract { background: #f7f7f7; border-left: 3px solid #444; padding: 8px 12px; margin: 0 0 8px 0; font-size: 10pt; }
 .abstract .lbl { font-weight: bold; }
 .kw { font-size: 9.8pt; margin: 4px 0 16px 0; padding-bottom: 10px; border-bottom: 1px solid #999; }
@@ -337,7 +347,9 @@ def build_html(lang):
         if t == "title":
             html_blocks.append(f'<div class="title">{html.escape(b[lang])}</div>')
         elif t == "author":
-            html_blocks.append(f'<div class="author">{html.escape(b[lang])}</div>')
+            lines = b[lang] if isinstance(b[lang], list) else [b[lang]]
+            inner = f'<div class="aname">{html.escape(lines[0])}</div>' + "".join(f'<div class="aline">{html.escape(x)}</div>' for x in lines[1:])
+            html_blocks.append(f'<div class="author">{inner}</div>')
         elif t in ("abstract", "keywords"):
             cls = "abstract" if t == "abstract" else "kw"
             lbl = ("<span class='lbl'>摘要：</span>" if zh else "<span class='lbl'>Abstract. </span>") if t == "abstract" else ""
@@ -375,7 +387,9 @@ def build_html(lang):
         if t == "title":
             out.append(f'<div class="title">{html.escape(b[lang])}</div>')
         elif t == "author":
-            out.append(f'<div class="author">{html.escape(b[lang])}</div>')
+            lines = b[lang] if isinstance(b[lang], list) else [b[lang]]
+            inner = f'<div class="aname">{html.escape(lines[0])}</div>' + "".join(f'<div class="aline">{html.escape(x)}</div>' for x in lines[1:])
+            out.append(f'<div class="author">{inner}</div>')
         elif t == "abstract":
             lbl = "<span class='lbl'>摘要：</span>" if zh else "<span class='lbl'>Abstract. </span>"
             out.append(f'<div class="abstract">{lbl}{inline_tex_replace(b[lang])}</div>')
