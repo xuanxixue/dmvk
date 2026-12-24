@@ -25,3 +25,8 @@ Thumbs.db
 
 # 外部下载的 benchmark 数据副本（CC-BY-NC-4.0，不随代码仓库分发）
 research/ineq_001/benchmark/
+
+# KaTeX 渲染中间文件（由 build_paper.py 生成）
+research/ineq_001/paper/katex_jobs.json
+research/ineq_001/paper/katex_out.json
+research/ineq_001/paper/render_katex.js
