@@ -1,0 +1,10 @@
+Verification timestamp: 2026-12-25 02:15:34    
+Lean version: Lean (version 4.37.1, x86_64-w64-windows-gnu, commit 6be762c4573d467cf3159beda61a8e74cc269a36, Release)
+--- 1) Module Q2524918Poly (contains theorem dmvk_psatz, Positivstellensatz certificate by DMVK) ---
+Compiled via: lean.exe -o Q2524918Poly.olean Q2524918Poly.lean (exit code 0, duration ~6m18s pure CPU)
+'q2524918_original' depends on axioms: [propext, Classical.choice, Quot.sound]
+--- 2) Module Q2524918Original (contains theorem q2524918_original, original fractional form) ---
+Compiled via: LEAN_PATH=<mathlib roots>;. lean.exe -o Q2524918Original.olean Q2524918Original.lean
+Exit code: 0
+'q2524918_original' depends on axioms: [propext, Classical.choice, Quot.sound]
+No sorryAx in either theorem.

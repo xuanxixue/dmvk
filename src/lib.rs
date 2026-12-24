@@ -28,6 +28,7 @@ pub mod numbertheory;
 pub mod parser;
 pub mod poly;
 pub mod prooftrace;
+pub mod psatz;
 pub mod rational;
 pub mod refute;
 pub mod risch;

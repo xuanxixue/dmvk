@@ -133,7 +133,67 @@ mod mathlib_path_tests {
     }
 }
 
-/// 探测 Mathlib 是否真正可用：用 lean 内核编译一句 `import Mathlib`。
+/// 默认窄导入模块集。完整 `import Mathlib` 在 Windows 上需要映射全部 .olean
+/// 文件（数 GB commit charge），在页面文件受限的机器上会因 mmap 失败而探测不过；
+/// 窄导入只映射实际使用的策略/定理模块，内存占用小、启动快得多。
+/// 可用 `DMVK_MATHLIB_IMPORTS`（逗号/空白分隔模块名）覆盖，或设 `DMVK_MATHLIB_FULL=1` 回到全量导入。
+fn mathlib_import_modules(claim: Option<&Claim>) -> Vec<String> {
+    if std::env::var_os("DMVK_MATHLIB_FULL").map(|v| v == "1").unwrap_or(false) {
+        return vec!["Mathlib".to_string()];
+    }
+    if let Ok(custom) = std::env::var("DMVK_MATHLIB_IMPORTS") {
+        let mods: Vec<String> = custom
+            .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect();
+        if !mods.is_empty() {
+            return mods;
+        }
+    }
+    let mut mods = vec![
+        "Mathlib.Basic.Real.Basic".to_string(),
+        "Mathlib.Tactic.Ring".to_string(),
+        "Mathlib.Tactic.NormNum".to_string(),
+        "Mathlib.Tactic.Linarith".to_string(),
+        "Mathlib.Tactic.FieldSimp".to_string(),
+    ];
+    if let Some(c) = claim {
+        let mut needs_trig = false;
+        fn scan(e: &Expr, found: &mut bool) {
+            match e {
+                Expr::Call(f, args) => {
+                    if f == "sin" || f == "cos" { *found = true; }
+                    for a in args { scan(a, found); }
+                }
+                Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b) | Expr::Pow(a, b) => {
+                    scan(a, found); scan(b, found);
+                }
+                Expr::Neg(a) => scan(a, found),
+                _ => {}
+            }
+        }
+        scan(&c.lhs, &mut needs_trig);
+        scan(&c.rhs, &mut needs_trig);
+        for con in &c.constraints {
+            scan(&con.lhs, &mut needs_trig);
+            scan(&con.rhs, &mut needs_trig);
+        }
+        if needs_trig {
+            mods.push("Mathlib.Analysis.SpecialFunctions.Trigonometric.Basic".to_string());
+        }
+    }
+    mods
+}
+
+pub(crate) fn mathlib_import_source(claim: Option<&Claim>) -> String {
+    mathlib_import_modules(claim)
+        .iter()
+        .map(|m| format!("import {}\n", m))
+        .collect()
+}
+
+/// 探测 Mathlib 是否真正可用：用 lean 内核编译窄导入语句。
 /// 只有实际编译通过才返回 true——不靠路径猜测，杜绝误报 PROVEN。
 pub fn mathlib_available() -> bool {
     static PROBE_CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
@@ -147,7 +207,8 @@ pub fn mathlib_available() -> bool {
         Some(m) => m,
         None => return false,
     };
-    let cache_key = format!("{}\0{}", bin, ml);
+    let import_block = mathlib_import_source(None);
+    let cache_key = format!("{}\0{}\0{}", bin, ml, import_block);
     let cache = PROBE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(entries) = cache.lock() {
         if let Some(available) = entries.get(&cache_key) {
@@ -170,7 +231,7 @@ pub fn mathlib_available() -> bool {
         return false;
     }
     let file = dir.join("probe.lean");
-    if std::fs::write(&file, "import Mathlib\n#check Nat.add_comm\n").is_err() {
+    if std::fs::write(&file, format!("{}#check Nat.add_comm\n", import_block)).is_err() {
         return false;
     }
     let _lean_guard = match LEAN_PROCESS_GUARD.get_or_init(|| Mutex::new(())).lock() {
@@ -272,6 +333,36 @@ fn rat_lit(q: &Rational) -> String {
 
 /// 把表达式翻译为 Lean 4 源码（无变量除法、无超越函数）。
 fn translate(e: &Expr, vars: &BTreeMap<String, String>) -> Translatable {
+    translate_ext(e, vars, false)
+}
+
+/// `ml_real` 仅在 Real 类型且 Mathlib 探测通过时开启：允许变量除法
+/// （由 field_simp + where 非零前提处理，证不出即失败，绝不放宽命题）
+/// 与 sin/cos（映射到 Real.sin / Real.cos，导入 Trigonometric.Basic）。
+fn translate_ext(e: &Expr, vars: &BTreeMap<String, String>, ml_real: bool) -> Translatable {
+    if ml_real {
+        match e {
+            Expr::Div(a, b) => {
+                if let Some(q) = const_q(b) {
+                    if q.is_zero() { return Translatable::Unsupported("除数为零".into()); }
+                }
+                return match (translate_ext(a, vars, true), translate_ext(b, vars, true)) {
+                    (Translatable::Ok(x, _), Translatable::Ok(y, _)) => Translatable::Ok(format!("({} / {})", x, y), false),
+                    (Translatable::Unsupported(m), _) | (_, Translatable::Unsupported(m)) => Translatable::Unsupported(m),
+                };
+            }
+            Expr::Call(f, args) if (f == "sin" || f == "cos") && args.len() == 1 => {
+                return match translate_ext(&args[0], vars, true) {
+                    Translatable::Ok(x, _) => {
+                        let head = if f == "sin" { "Real.sin" } else { "Real.cos" };
+                        Translatable::Ok(format!("({} {})", head, x), false)
+                    }
+                    u => u,
+                };
+            }
+            _ => {}
+        }
+    }
     match e {
         Expr::Num(q) => Translatable::Ok(rat_lit(q), q.is_integer()),
         Expr::Sym(s) => match vars.get(s) {
@@ -402,11 +493,12 @@ fn collect_vars(claim: &Claim, ctx: &Ctx) -> Result<(BTreeMap<String, String>, O
 /// 生成 Lean 源码。`tactic` 是要尝试的证明策略。
 fn build_source(claim: &Claim, ctx: &Ctx, tactic: &str, ty: &str, use_mathlib: bool) -> Result<String, String> {
     let (vars, _) = collect_vars(claim, ctx)?;
-    let (l, li) = match translate(&claim.lhs, &vars) {
+    let ml_real = use_mathlib && ty == "Real";
+    let (l, li) = match translate_ext(&claim.lhs, &vars, ml_real) {
         Translatable::Ok(s, i) => (s, i),
         Translatable::Unsupported(m) => return Err(m),
     };
-    let (r, ri) = match translate(&claim.rhs, &vars) {
+    let (r, ri) = match translate_ext(&claim.rhs, &vars, ml_real) {
         Translatable::Ok(s, i) => (s, i),
         Translatable::Unsupported(m) => return Err(m),
     };
@@ -421,7 +513,24 @@ fn build_source(claim: &Claim, ctx: &Ctx, tactic: &str, ty: &str, use_mathlib: b
         return Err("含分数系数，核心库策略不适用（需 Mathlib）".into());
     }
 
-    let binders: Vec<String> = vars.values().map(|v| format!("({} : {})", v, ty)).collect();
+    let mut binders: Vec<String> = vars.values().map(|v| format!("({} : {})", v, ty)).collect();
+    for (i, con) in claim.constraints.iter().enumerate() {
+        let cl = match translate_ext(&con.lhs, &vars, ml_real) {
+            Translatable::Ok(s, ci) => {
+                if discrete_type && !ci { return Err("约束含有理系数，不能按离散语义翻译".into()); }
+                s
+            }
+            Translatable::Unsupported(m) => return Err(m),
+        };
+        let cr = match translate_ext(&con.rhs, &vars, ml_real) {
+            Translatable::Ok(s, ci) => {
+                if discrete_type && !ci { return Err("约束含有理系数，不能按离散语义翻译".into()); }
+                s
+            }
+            Translatable::Unsupported(m) => return Err(m),
+        };
+        binders.push(format!("(h{} : ({} : {}) {} ({} : {}))", i, cl, ty, rel_op(con.rel), cr, ty));
+    }
     let binder_str = if binders.is_empty() {
         String::new()
     } else {
@@ -429,15 +538,21 @@ fn build_source(claim: &Claim, ctx: &Ctx, tactic: &str, ty: &str, use_mathlib: b
     };
 
     // 两侧都显式标注类型，避免无变量时类型无法推断
-    // 有 Mathlib 时显式 import，才能用 ring/norm_num/field_simp
+    // 有 Mathlib 时使用窄导入（可用 DMVK_MATHLIB_IMPORTS 覆盖），避免全量 import Mathlib 的 mmap 开销
     let import_line = if use_mathlib {
-        "import Mathlib\n"
+        mathlib_import_source(Some(claim))
+    } else {
+        String::new()
+    };
+    let linter_opts = if tactic.contains("first |") {
+        "set_option linter.unreachableTactic false\nset_option linter.unusedTactic false\n"
     } else {
         ""
     };
     Ok(format!(
-        "{}-- 由 DMVK 生成，交由 Lean 4 内核独立检查\ntheorem dmvk_thm {} : ({} : {}) {} ({} : {}) := by {}\n",
+        "{}{}-- 由 DMVK 生成，交由 Lean 4 内核独立检查\ntheorem dmvk_thm {} : ({} : {}) {} ({} : {}) := by {}\n",
         import_line,
+        linter_opts,
         binder_str,
         l,
         ty,
@@ -449,7 +564,7 @@ fn build_source(claim: &Claim, ctx: &Ctx, tactic: &str, ty: &str, use_mathlib: b
 }
 
 /// 运行 lean 检查单个源码文件
-fn run_lean(bin: &str, source: &str, mathlib: Option<&str>) -> Result<(bool, String), String> {
+pub(crate) fn run_lean(bin: &str, source: &str, mathlib: Option<&str>) -> Result<(bool, String), String> {
     let run_id = LEAN_RUN_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
     let dir = std::env::temp_dir().join(format!("dmvk_lean_{}_{}", std::process::id(), run_id));
     std::fs::create_dir(&dir).map_err(|e| format!("创建临时目录失败：{}", e))?;
@@ -506,15 +621,25 @@ pub fn prove(claim: &Claim, ctx: &Ctx) -> LeanResult {
         Err(e) => return LeanResult::fail(&e),
     };
 
-    // 核心库策略（始终可用）
-    //   omega  —— 整数线性算术；simp —— 基础重写；decide —— 闭项；rfl —— 定义性相等
-    // Mathlib 策略（仅探测通过时）：ring/norm_num/field_simp —— 非线性多项式与有理函数
-    let tactics_int_core = ["omega", "simp", "decide", "rfl"];
-    let tactics_rat_core = ["simp", "rfl"];
-    let tactics_int_ml = ["ring", "norm_num", "omega", "simp", "field_simp", "rfl"];
-    let tactics_rat_ml = ["ring", "norm_num", "field_simp", "simp", "rfl"];
-    let tactics_real_core = ["simp", "rfl"];
-    let tactics_real_ml = ["ring", "norm_num", "field_simp", "simp", "rfl"];
+    // 单次 Lean 进程内按 first-combinator 顺序尝试所有候选策略，
+    // 避免每个策略单独启动一次进程并重复映射 olean（原先一次验证常耗时一分钟以上）。
+    // 完整执行的策略组合原样写入 theorem 源码的 `by` 后，可由任何人用 Lean 内核独立复核。
+    let mut has_trig = false;
+    fn scan_trig(e: &Expr, found: &mut bool) {
+        match e {
+            Expr::Call(f, args) => {
+                if f == "sin" || f == "cos" { *found = true; }
+                for a in args { scan_trig(a, found); }
+            }
+            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b) | Expr::Pow(a, b) => {
+                scan_trig(a, found); scan_trig(b, found);
+            }
+            Expr::Neg(a) => scan_trig(a, found),
+            _ => {}
+        }
+    }
+    scan_trig(&claim.lhs, &mut has_trig);
+    scan_trig(&claim.rhs, &mut has_trig);
 
     let mut last_src = String::new();
     let mut last_out = String::new();
@@ -527,36 +652,41 @@ pub fn prove(claim: &Claim, ctx: &Ctx) -> LeanResult {
     };
 
     for (ty, discrete_type) in type_candidates {
-        let tactics: &[&str] = if use_mathlib {
-            if ty == "Rat" { &tactics_rat_ml }
-            else if discrete_type { &tactics_int_ml } else { &tactics_real_ml }
-        } else {
-            if ty == "Int" || ty == "Nat" { &tactics_int_core }
-            else if ty == "Rat" { &tactics_rat_core }
-            else { &tactics_real_core }
-        };
-        for t in tactics {
-            let src = match build_source(claim, ctx, t, ty, use_mathlib) {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-            match run_lean(&bin, &src, ml_ref) {
-                Ok((true, out)) => {
-                    let lib = if use_mathlib { "Mathlib" } else { "核心库" };
-                    return LeanResult {
-                        ok: true,
-                        tactic: format!("{} ({}, {})", t, ty, lib),
-                        source: src,
-                        output: out,
-                        reason: String::new(),
-                    }
-                }
-                Ok((false, out)) => {
-                    last_src = src;
-                    last_out = out;
-                }
-                Err(e) => return LeanResult::fail(&e),
+        let combo: String = if use_mathlib {
+            if ty == "Rat" {
+                "first | ring | linarith | norm_num | nlinarith | (field_simp <;> ring) | (field_simp <;> done) | (simp <;> done) | rfl".to_string()
+            } else if discrete_type {
+                "first | ring | omega | norm_num | linarith | nlinarith | (field_simp <;> ring) | (simp <;> done) | rfl".to_string()
+            } else if has_trig {
+                "first | ring | linarith | nlinarith | norm_num | (simp [Real.sin_sq_add_cos_sq] <;> done) | (field_simp <;> ring) | (field_simp <;> done) | (simp <;> done) | (ring_nf; simp [Real.sin_sq_add_cos_sq] <;> done) | rfl".to_string()
+            } else {
+                "first | ring | linarith | norm_num | nlinarith | (field_simp <;> ring) | (field_simp <;> done) | (simp <;> done) | (simp <;> ring) | rfl".to_string()
             }
+        } else if ty == "Int" || ty == "Nat" {
+            "first | omega | decide | (simp <;> done) | rfl".to_string()
+        } else {
+            "first | (simp <;> done) | rfl".to_string()
+        };
+        let src = match build_source(claim, ctx, &combo, ty, use_mathlib) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        match run_lean(&bin, &src, ml_ref) {
+            Ok((true, out)) => {
+                let lib = if use_mathlib { "Mathlib" } else { "核心库" };
+                return LeanResult {
+                    ok: true,
+                    tactic: format!("{} ({}, {})", combo, ty, lib),
+                    source: src,
+                    output: out,
+                    reason: String::new(),
+                }
+            }
+            Ok((false, out)) => {
+                last_src = src;
+                last_out = out;
+            }
+            Err(e) => return LeanResult::fail(&e),
         }
     }
 
@@ -669,7 +799,7 @@ pub fn check_counterexample(
     if sort == Sort::Real && !use_mathlib {
         return LeanResult::fail("Real 反例需要可用的 Mathlib norm_num 复核");
     }
-    let tactic = if use_mathlib { "norm_num" } else { "decide" };
+    let tactic = if use_mathlib { "first | norm_num | (field_simp <;> norm_num) | (simp <;> done) | rfl" } else { "decide" };
 
     // 反例命题是"关系不成立"
     let neg_rel = match claim.rel {
@@ -680,7 +810,7 @@ pub fn check_counterexample(
         Rel::Gt => "≤",
         Rel::Ge => "<",
     };
-    let import_line = if use_mathlib { "import Mathlib\n" } else { "" };
+    let import_line = if use_mathlib { mathlib_import_source(None) } else { String::new() };
     let mut propositions = constraint_sources;
     propositions.push(format!("(({} : {}) {} ({} : {}))", ls, ty, neg_rel, rs, ty));
     let proposition = propositions.join(" ∧ ");
@@ -881,9 +1011,9 @@ mod tests {
         let result = prove(&parsed.claim, &parsed.ctx);
         assert!(result.ok, "Lean rejected the generated proof: {}", result.output);
         assert!(result.tactic.contains("Mathlib"), "{}", result.tactic);
-        assert!(result.source.contains("import Mathlib"));
+        assert!(result.source.contains("import Mathlib"), "{}", result.source);
         assert!(result.source.contains("(x : Real)"), "{}", result.source);
-        assert!(result.tactic.starts_with("ring"), "{}", result.tactic);
+        assert!(result.tactic.contains("ring"), "{}", result.tactic);
         assert!(crate::mcp::capabilities_public().contains("Mathlib 可用"));
     }
 }

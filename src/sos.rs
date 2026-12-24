@@ -62,7 +62,7 @@ fn ordinary_monomial(m: &Mono, vt: &VarTable) -> Result<(), String> {
 /// Positive pivots use Schur complements. A zero pivot requires the remaining
 /// row to vanish; otherwise a 2x2 principal minor is negative. This handles
 /// singular PSD matrices without numeric tolerances or exponential minor tests.
-fn verify_psd(gram: &[Vec<Rational>]) -> Result<(), String> {
+pub(crate) fn verify_psd(gram: &[Vec<Rational>]) -> Result<(), String> {
     let n = gram.len();
     if n == 0 || n > MAX_GRAM_BASIS || gram.iter().any(|r| r.len() != n) {
         return Err("Gram matrix must be square with 1..=64 rows".into());

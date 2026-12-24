@@ -22,3 +22,6 @@ Thumbs.db
 .idea/
 .vscode/.ms_upload_cache
 .ms_upload_cache
+
+# 外部下载的 benchmark 数据副本（CC-BY-NC-4.0，不随代码仓库分发）
+research/ineq_001/benchmark/

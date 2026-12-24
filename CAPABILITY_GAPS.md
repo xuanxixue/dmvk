@@ -9,6 +9,7 @@
 | 严格数值界与反例 | 已实现 | `interval.rs`、`refute.rs`；有限维数和预算 |
 | 自适应反例搜索 | 有限实现 | 区间分支细化、精确候选复核，并回退网格搜索；没有反例仍为 `UNKNOWN` |
 | SOS 非负性证明 | 有限实现 | `sos.rs` + `kernel.rs`；内核自动尝试精确平方完成，包含多变量二次式及部分稀疏高次式；另可独立验证多变量外部 Gram 证书（基大小最多 64）。自动搜索不完备，失败不表示该多项式不是非负 |
+| 带约束 Positivstellensatz 证书 | 已接入精确复核与 Lean 背书 | `psatz.rs`；支持 `>=/<=` 目标与 `where` 非负/等式约束的多乘子块（含约束乘积 `mult=[i,j]`）与等式乘子 `H_k·E_k`；精确有理 Schur 补 PSD + 恒等式零浮点复核给 `CERTIFIED`；`psatz-lean` 经精确 LDLᵀ 平方分解导出 Lean 定理并由内核验证（无 `sorryAx`）给 `PROVEN`。证书搜索本身在外部完成，非内核完备构造器 |
 | 符号微分 | 已实现 | `calculus.rs`；支持偏导、高阶导、梯度、Hessian 和 Taylor 展开 |
 | 精确线性代数 | 已实现 | `matrix.rs`；RREF、行列式、秩、逆、方程组、特征多项式 |
 | 极限、求根与有限求和 | 有限实现 | `analysis.rs`、`matrix.rs`；仅覆盖实现的规则与求根范围 |
@@ -24,6 +25,21 @@
 | Web / MCP / CLI | 已接入并完成本轮回归 | `server.rs`、`mcp.rs`、`main.rs`；CLI 与 MCP 积分证书、CLI 与 HTTP SOS 证书生成/复核均通过；HTTP 健康、积分证书复核、轨迹重放及 V1 计算器旧入口均通过；统一首页校验器新增 SOS 与积分证书两个内核接口入口 |
 
 Mathlib 固定版本与缓存安装在本机 `D:/dmvktools/mathlib4-4.37.1`。第一次 DMVK 探测暴露出路径解析错误：源码项目根目录被误当成编译搜索根，遮住 `.lake/build/lib/lean/Mathlib.olean`。修复后，`import Mathlib`、Mathlib `ring` 示例及 DMVK 生成的非线性恒等式证明均通过；离线/其他机器若没有配置相同的 Lean 与 Mathlib 构建，策略会自动降级。
+
+后续在本机（Windows）发现：默认全量 `import Mathlib` 会因一次性映射大量 `.olean` 导致 `failed to allocate ... .olean` 并使 `mathlib_available()` 静默降级为核心库。为此 `lean.rs` 改为**窄导入**（默认仅导入 `Mathlib.Basic.Real.Basic`、`Mathlib.Tactic.Ring`、`Mathlib.Tactic.NormNum`、`Mathlib.Tactic.Linarith`、`Mathlib.Tactic.FieldSimp`，命题含 `sin/cos` 时追加三角模块），可用 `DMVK_MATHLIB_IMPORTS`（逗号/分号/空白分隔模块名）显式覆盖，或 `DMVK_MATHLIB_FULL=1` 强制回全量导入。每次证明只在单个 Lean 进程内运行策略组合（避免逐策略反复起进程），`where` 约束会翻译为定理前提 binder，并支持实数变量除法与 `sin/cos` 翻译；所有 Lean 进程通过全局互斥锁串行执行以保护 Windows commit/handle 预算。
+
+### 带约束 Positivstellensatz 证书（psatz-v1）
+
+CLI 新增两个入口（HTTP/MCP 暂未同步挂载）：
+- `dmvk psatz-check "<命题>" <证书.json>`：先做精确有理验证，通过后输出 `CERTIFIED`。
+- `dmvk psatz-lean "<命题>" <证书.json> [--out f.lean]`：先通过上述精确验证，再用精确有理 LDLᵀ（带非零主元行列同步置换）把每个 Gram 块分解为 `Σ d_k q_k²`（`d_k > 0`），生成 `mul_nonneg`/`sq_nonneg` 证明项与分块 `ring` 恒等式桥接，调用 Lean 内核编译并审计 `#print axioms`（含 `sorryAx` 或编译报错一律拒绝）。通过则输出 `PROVEN`，指定 `--out` 时保存 `.lean` 源码。导出文件默认设 `maxRecDepth 200000`、`maxHeartbeats 4000000`。
+
+证书 JSON 格式：
+- 顶层 `{"schema":"psatz-v1", "vars":["u","v","w"], "blocks":[...], "eq_mults":[...]}`。
+- **`vars` 强烈建议显式提供**：内部 `VarTable` 槽位取决于变量在命题字符串中首次出现的顺序（例如首项是 `2*w` 时内部顺序是 `w,v,u` 而非 `u,v,w`），`vars` 把 `basis`/`exp` 的每一维按变量名映射到正确槽位，避免坐标错位。不提供时按内部槽位顺序解释。
+- `blocks[i]`：`mult` 为非负约束在 `where` 中的 0-based 下标数组（空数组 `[]` 表示纯 SOS 乘子 1，多元素如 `[1,2]` 表示乘积约束 `g_1*g_2`；**不允许引用 `=` 型等式约束下标**）；`basis` 为普通单项式指数数组（每项维度数等于自由变量数，去重，大小 `1..=64`）；`gram` 为对应维数的精确有理字符串方阵（只接受整数字符串或 `a/b`，**拒绝浮点小数字符串**），须通过精确 Schur 补 PSD 检验。
+- `eq_mults[j]`：`constraint` 为 `=` 型等式约束下标，`terms` 为 `[{"exp":[...],"coeff":"..."}]`（自由系数多项式 `H`），恒等式为 `P = Σ_b mult_b·(vᵀG_b v) + Σ_j H_j·E_j`。
+- 边界：目标关系仅支持 `>=` 与 `<=`；`where` 中的 `>`/`<` 归入非负乘子源（闭半代数集语义，非严格正性证书）；不支持 `!=` 约束；分式命题需先由外部通分转为多项式（或像 `research/ineq_001` 中那样在 Lean 内补一个 `field_simp`+`ring` 的分式桥接定理）；多 Gram 块精确复核结果目前属于 `psatz` 独立通道，不回写 `kernel.rs` 的单命题自动 `CERTIFIED` 流程。
 
 ## 重点能力的准确解释
 
@@ -51,7 +67,7 @@ Mathlib 固定版本与缓存安装在本机 `D:/dmvktools/mathlib4-4.37.1`。�
 
 ## 发布前仍需核验
 
-- 最新全量 Rust 测试 `cargo test --all-targets` 为 276/276，release 构建和 CLI 21/21 核心、6/6 扩展自检通过；新对数导数规则另经 CLI 生成并复核证书。GNU 链接器在中文工作路径下无法链接，源码构建与测试使用英文临时路径；
+- 最新库单元测试 `cargo test --release --lib` 共 281 个（含 `psatz` 精确复核/拒绝规则/LDLᵀ 自检与显式 `vars` 重排测试）；其中 `lean::tests` 与 `psatz` 的真外部 Lean 测试需设置 `DMVK_LEAN` 与 `DMVK_MATHLIB`（未设 `DMVK_LEAN` 时个别 Lean 测试会直接 panic 提示未找到 lean，而非代码回归）。GNU 链接器在中文工作路径下无法链接，源码构建与测试使用英文路径 `D:/dmvktools/dmvk-src`；
 - Mathlib 4.37.1 导入检查、DMVK `lean` 探测以及 `x^2 + 2*x + 1 = (x+1)^2` 的 `PROVEN` 端到端流程已通过；
 - CLI 求导轨迹 JSON 导出/重放与错误退出码、HTTP 健康及求导重放，以及 V1 `/calculator.html`、`/proof_explorer.html` 兼容入口已回归通过；既有 CLI/MCP 积分证书和 CLI/HTTP SOS 证书回归记录仍有效；
 - V1 页面差异审计已完成：物理公式 12/12、数学工具 6/6、校验工具 3/3、资源 21/21 均迁移到首页；公式/资源数据、端口与校验接口一致，数值求导、梯形积分、二分求根和显示精度保持一致。旧计算器与步骤浏览页面也可分别通过 `/calculator.html`、`/proof_explorer.html` 直接打开；

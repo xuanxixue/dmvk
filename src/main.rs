@@ -399,6 +399,52 @@ fn cmd_sos_check(input: &str, path: &str) -> i32 {
     }
 }
 
+fn cmd_psatz_check(input: &str, path: &str) -> i32 {
+    let text = match std::fs::read_to_string(path) {
+        Ok(v) => v, Err(e) => { eprintln!("读取 Positivstellensatz 证书失败：{}", e); return 1; }
+    };
+    let parsed = match dmvk::parser::parse(input) {
+        Ok(v) => v, Err(e) => { eprintln!("命题解析失败：{}", e); return 1; }
+    };
+    match dmvk::psatz::check_for_claim(&parsed.claim, &text) {
+        Ok((prob, cert)) => {
+            println!("状态: CERTIFIED");
+            println!("说明: {}", cert.description);
+            println!("约束计数: {} 个非负乘子源约束, {} 个等式约束; 目标多项式 {} 项", prob.nonneg.len(), prob.eqs.len(), prob.target.terms.len());
+            0
+        }
+        Err(e) => { eprintln!("Positivstellensatz 证书复核失败：{}", e); 1 }
+    }
+}
+
+fn cmd_psatz_lean(input: &str, path: &str, out_path: &str) -> i32 {
+    let text = match std::fs::read_to_string(path) {
+        Ok(v) => v, Err(e) => { eprintln!("读取 Positivstellensatz 证书失败：{}", e); return 1; }
+    };
+    let parsed = match dmvk::parser::parse(input) {
+        Ok(v) => v, Err(e) => { eprintln!("命题解析失败：{}", e); return 1; }
+    };
+    let (prob, cert) = match dmvk::psatz::check_for_claim(&parsed.claim, &text) {
+        Ok(v) => v,
+        Err(e) => { eprintln!("Positivstellensatz 精确复核未通过，拒绝进入 Lean 导出：{}", e); return 1; }
+    };
+    match dmvk::psatz::prove_with_lean(&parsed.claim, &prob, &cert) {
+        Ok((source, lean_out)) => {
+            if !out_path.is_empty() {
+                if let Err(e) = std::fs::write(out_path, &source) {
+                    eprintln!("Lean 证明通过但写出 .lean 文件失败：{}", e); return 1;
+                }
+            }
+            println!("状态: PROVEN");
+            println!("复核: DMVK 精确有理 Positivstellensatz 证书验证 + Lean 4 内核独立验证通过（#print axioms 无 sorryAx）");
+            if !out_path.is_empty() { println!("Lean 源码: {}", out_path); }
+            println!("Lean 输出: {}", lean_out.trim());
+            0
+        }
+        Err(e) => { eprintln!("Lean 内核独立证明未通过：{}", e); 1 }
+    }
+}
+
 fn cmd_spec() {
     let c = dmvk::mcp::capabilities_public();
     println!("{}", c);
@@ -572,6 +618,8 @@ fn usage() {
     println!("  dmvk integrate-check <证书.json>   复核积分证书");
     println!(r#"  dmvk sos "<命题>"                  生成精确 SOS Gram 证书"#);
     println!(r#"  dmvk sos-check "<命题>" <证书.json> 复核外部 Gram 证书"#);
+    println!(r#"  dmvk psatz-check "<命题>" <证书.json> 复核带约束 Positivstellensatz 多块证书 (psatz-v1)"#);
+    println!(r#"  dmvk psatz-lean "<命题>" <证书.json> [--out f.lean] 精确复核后导出并运行 Lean 4 内核证明"#);
     println!("\n命题语法:");
     println!("  [var n : Int] <左式> <关系> <右式> [where <约束>, ...]");
     println!("  关系: = == != < <= > >=");
@@ -700,6 +748,17 @@ fn main() {
             let input = args.get(2).cloned().unwrap_or_default();
             let path = args.get(3).cloned().unwrap_or_default();
             if input.trim().is_empty() || path.is_empty() { eprintln!(r#"用法：dmvk sos-check "<命题>" <证书.json>"#); 2 } else { cmd_sos_check(input.trim(), path.trim()) }
+        }
+        "psatz-check" => {
+            let input = args.get(2).cloned().unwrap_or_default();
+            let path = args.get(3).cloned().unwrap_or_default();
+            if input.trim().is_empty() || path.is_empty() { eprintln!(r#"用法：dmvk psatz-check "<命题>" <证书.json>"#); 2 } else { cmd_psatz_check(input.trim(), path.trim()) }
+        }
+        "psatz-lean" => {
+            let input = args.get(2).cloned().unwrap_or_default();
+            let path = args.get(3).cloned().unwrap_or_default();
+            let out_path = args.iter().position(|a| a == "--out").and_then(|i| args.get(i + 1)).cloned().unwrap_or_default();
+            if input.trim().is_empty() || path.is_empty() { eprintln!(r#"用法：dmvk psatz-lean "<命题>" <证书.json> [--out f.lean]"#); 2 } else { cmd_psatz_lean(input.trim(), path.trim(), out_path.trim()) }
         }
         "selftest" => cmd_selftest(use_lean),
         "lean" => {
